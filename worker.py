@@ -24,6 +24,7 @@ from pathlib import Path
 
 from config import DOWNLOADS_DIR, PARTS_DIR, SCHEDULE_GAP_HOURS
 from cleanup import delete_files, plan_cleanup
+from crashlog import log_event
 from downloader import download_video
 from ffmpeg_cmd import (
     build_cut_command,
@@ -66,6 +67,9 @@ class Part:
     scheduled_at: str = ""
     published_url: str | None = None
     error: str | None = None
+    # Live progress (runtime only): 0-100 within the current stage.
+    progress: int = 0
+    stage: str = ""  # download|cut|upload — what `progress` measures
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -76,6 +80,7 @@ class Part:
         for k in (
             "file", "thumb", "title", "description", "hashtags",
             "status", "scheduled_at", "published_url", "error",
+            "progress", "stage",
         ):
             if k in d:
                 data[k] = d[k]
@@ -96,6 +101,7 @@ class Job:
     thumb_source: str = ""
     created_at: str = ""
     error: str | None = None
+    download_pct: int = 0  # live download progress, 0-100
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -134,6 +140,52 @@ def build_parts_for_job(job: Job, short_title: str, description: str, hashtags: 
     return parts
 
 
+# Upload progress is step-based, not byte-based: Facebook's composer
+# gives no byte progress, so each real composer step maps to a %.
+UPLOAD_STEP_PCT = {
+    "open_composer": 10,
+    "choose_file": 25,
+    "wait_encode": 55,
+    "fill_details": 75,
+    "set_schedule": 90,
+    "publish": 100,
+}
+
+
+def overall_progress(job: Job) -> tuple[int, str]:
+    """(percent 0-100, label) for the whole job, phase-scoped and honest.
+
+    The bar tracks the CURRENT phase: download %, then parts cut, then
+    parts uploaded. Examples: "Downloading 42%", "Cutting Part 3 of 18 —
+    17%", "Part 3 of 18 uploading — 62%".
+    """
+    total = len(job.parts)
+    if job.status == "done":
+        return 100, "All parts scheduled ✓"
+    if job.status in ("failed",):
+        return 0, f"Failed — {job.error or ''}"[:60]
+    if total == 0:
+        if job.status == "downloading":
+            return max(0, min(100, job.download_pct)), f"Downloading {job.download_pct}%"
+        return 0, "Starting…"
+    cut = sum(1 for p in job.parts if p.status in ("cut", "uploading", "scheduled"))
+    done = sum(1 for p in job.parts if p.status == "scheduled")
+    current = next(
+        (p for p in job.parts if p.status in ("cutting", "uploading")), None
+    )
+    if job.status == "cutting" or (cut < total and done == 0):
+        frac = (cut + (current.progress / 100 if current else 0)) / total
+        no = current.no if current else cut + 1
+        return int(frac * 100), f"Cutting Part {no} of {total} — {int(frac * 100)}%"
+    if current is not None:
+        frac = (done + current.progress / 100) / total
+        return int(frac * 100), f"Part {current.no} of {total} uploading — {int(frac * 100)}%"
+    if done:
+        pct = int(done / total * 100)
+        return pct, f"{done} of {total} parts scheduled — {pct}%"
+    return 0, "Starting…"
+
+
 # ------------------------------------------------------------------ engine
 
 if QT_AVAILABLE:
@@ -143,6 +195,8 @@ if QT_AVAILABLE:
 
         job_changed = Signal(object)  # Job
         part_changed = Signal(str, int)  # job_id, part_no
+        progress_changed = Signal(str, object, str, int)  # job_id, part_no|None, stage, pct
+        overall_changed = Signal(str, int, str)  # job_id, pct, label
         log_entry = Signal(str, object, str, str, object, object)  # job, part, status, detail, url, err
         request_upload = Signal(object, object)  # page dict, part dict
         engine_idle = Signal()
@@ -154,18 +208,25 @@ if QT_AVAILABLE:
             downloader=download_video,
             metadata_fn=generate_metadata,
             runner=None,
+            cut_runner=None,
         ):
             super().__init__()
             self.state = state_store
             self._downloader = downloader
             self._metadata_fn = metadata_fn
             self._runner = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True))
+            # cut_runner(cmd, duration_s, progress_cb) -> result with
+            # returncode/stderr; when None, cuts run via _runner with no
+            # live % (progress jumps to 100% on success instead).
+            self._cut_runner = cut_runner
             self.jobs: list[Job] = []
             self._thread: threading.Thread | None = None
             self._stop = threading.Event()
             self._upload_event = threading.Event()
             self._upload_result: tuple[bool, str | None] = (False, "no result")
             self._selected_page: dict | None = None
+            self._uploading_job: Job | None = None
+            self._uploading_part_no: int | None = None
 
         # ------------------------------------------------------------ public API
         def set_page(self, page: dict | None) -> None:
@@ -193,6 +254,51 @@ if QT_AVAILABLE:
         def stop(self) -> None:
             self._stop.set()
             self._upload_event.set()
+
+        # ------------------------------------------------------------ progress
+        def _emit_progress(self, job: Job, part_no, stage: str, pct: int) -> None:
+            """Record + emit one progress update (thread-safe via signals)."""
+            pct = max(0, min(100, int(pct)))
+            if part_no is None:
+                job.download_pct = pct
+            else:
+                part = next((p for p in job.parts if p.no == part_no), None)
+                if part is not None:
+                    part.progress = pct
+                    part.stage = stage
+            self.progress_changed.emit(job.id, part_no, stage, pct)
+            overall_pct, label = overall_progress(job)
+            self.overall_changed.emit(job.id, overall_pct, label)
+
+        def _download_progress_cb(self, job: Job):
+            """yt-dlp progress hook -> download % (job-level, parts don't exist yet)."""
+
+            def cb(hook: dict) -> None:
+                if hook.get("status") == "finished":
+                    self._emit_progress(job, None, "download", 100)
+                    return
+                total = hook.get("total_bytes") or hook.get("total_bytes_estimate")
+                done = hook.get("downloaded_bytes") or 0
+                pct = int(done / total * 100) if total else 0
+                self._emit_progress(job, None, "download", pct)
+
+            return cb
+
+        def note_upload_step(self, step: str, detail: str = "") -> None:
+            """Called (GUI thread) from the browser's upload_step signal.
+
+            Maps the real composer step to a % for the part currently
+            uploading — step-based, never faked: the % only moves when
+            Facebook's composer actually reaches the next step.
+            """
+            job = self._uploading_job
+            part_no = self._uploading_part_no
+            if job is None or part_no is None:
+                return
+            pct = UPLOAD_STEP_PCT.get(step)
+            if pct is None:
+                return
+            self._emit_progress(job, part_no, "upload", pct)
 
         # ------------------------------------------------------------ internals
         def _ensure_running(self) -> None:
@@ -231,14 +337,18 @@ if QT_AVAILABLE:
             except Exception as exc:  # download/metadata failure etc.
                 job.status = "failed"
                 job.error = str(exc)
+                log_event(f"job {job.id[:8]}: FAILED — {exc}")
                 self._log(job, None, "failed", f"Job failed: {exc}", error=str(exc))
             self._save(job)
 
         # ------------------------------------------------------------ stages
         def _download(self, job: Job) -> None:
             job.status = "downloading"
+            log_event(f"job {job.id[:8]}: download started — {job.url}")
             self._save(job)
-            info = self._downloader(job.url, DOWNLOADS_DIR)
+            info = self._downloader(
+                job.url, DOWNLOADS_DIR, self._download_progress_cb(job)
+            )
             job.title = info.get("title", "")
             job.duration_s = float(info.get("duration") or 0)
             job.source_file = info.get("filepath", "")
@@ -247,6 +357,11 @@ if QT_AVAILABLE:
                 job.duration_s = probe_duration(job.source_file)
             if job.duration_s <= 0:
                 raise RuntimeError("Could not determine video duration")
+            self._emit_progress(job, None, "download", 100)
+            log_event(
+                f"job {job.id[:8]}: downloaded {job.title} "
+                f"({format_duration(job.duration_s)})"
+            )
             self._log(
                 job, None, "downloaded",
                 f"Downloaded: {job.title} ({format_duration(job.duration_s)})",
@@ -268,6 +383,7 @@ if QT_AVAILABLE:
 
         def _cut_parts(self, job: Job) -> None:
             job.status = "cutting"
+            log_event(f"job {job.id[:8]}: cutting {len(job.parts)} parts")
             self._save(job)
             PARTS_DIR.mkdir(parents=True, exist_ok=True)
             font = find_font()
@@ -275,13 +391,22 @@ if QT_AVAILABLE:
                 if self._stop.is_set():
                     return
                 part.status = "cutting"
+                part.stage = "cut"
+                part.progress = 0
                 self.part_changed.emit(job.id, part.no)
+                self._emit_progress(job, part.no, "cut", 0)
                 out = PARTS_DIR / f"{job.id}_part{part.no:02d}.mp4"
                 cmd = build_cut_command(
                     job.source_file, part.start_s,
                     part.end_s - part.start_s, job.crop, out,
                 )
-                res = self._runner(cmd)
+                if self._cut_runner is not None:
+                    res = self._cut_runner(
+                        cmd, part.end_s - part.start_s,
+                        lambda pct: self._emit_progress(job, part.no, "cut", pct),
+                    )
+                else:
+                    res = self._runner(cmd)
                 if res.returncode != 0:
                     part.status = "failed"
                     part.error = (res.stderr or "ffmpeg failed")[-500:]
@@ -305,12 +430,15 @@ if QT_AVAILABLE:
                     if tres.returncode == 0:
                         part.thumb = str(thumb_out)
                 part.status = "cut"
+                part.progress = 100
+                self._emit_progress(job, part.no, "cut", 100)
                 self._log(job, part.no, "cut", f"Part {part.no} cut ({part.end_s - part.start_s:.0f}s, 9:16)")
                 self.part_changed.emit(job.id, part.no)
                 self._save(job)
 
         def _upload_parts(self, job: Job) -> None:
             job.status = "uploading"
+            log_event(f"job {job.id[:8]}: uploading {len(job.parts)} parts")
             self._save(job)
             if not self._selected_page:
                 raise RuntimeError("No Facebook Page selected — pick a Page first")
@@ -324,15 +452,23 @@ if QT_AVAILABLE:
                 if self._stop.is_set():
                     return
                 part.status = "uploading"
+                part.stage = "upload"
+                part.progress = 0
+                self._uploading_job = job
+                self._uploading_part_no = part.no
                 self.part_changed.emit(job.id, part.no)
+                self._emit_progress(job, part.no, "upload", 0)
                 self._upload_event.clear()
                 self.request_upload.emit(self._selected_page, part.to_dict())
                 # Wait for the browser (GUI thread) to finish this part.
                 finished = self._upload_event.wait(timeout=15 * 60)
                 ok, result = self._upload_result if finished else (False, "upload timed out")
+                self._uploading_job = None
+                self._uploading_part_no = None
                 if ok:
                     part.status = "scheduled"
-                    part.published_url = result
+                    part.progress = 100
+                    self._emit_progress(job, part.no, "upload", 100)
                     self._log(
                         job, part.no, "scheduled",
                         f"Part {part.no} uploaded & scheduled for {part.scheduled_at}",

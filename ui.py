@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QClipboard, QPixmap
+from PySide6.QtGui import QClipboard, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -41,6 +42,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from crashlog import crash_log_path, log_event
+from ffmpeg_cmd import run_ffmpeg_with_progress
 from config import (
     APP_NAME,
     CACHE_DIR,
@@ -104,6 +107,11 @@ QSlider::handle:horizontal { width: 20px; height: 20px; margin: -6px 0;
   border-radius: 10px; background: #2DD4BF; border: 3px solid #062A31; }
 QSlider::sub-page:horizontal { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
   stop:0 #2DD4BF, stop:1 #22D3EE); border-radius: 4px; }
+QProgressBar { background: rgba(255,255,255,0.08); border: 1px solid rgba(45,212,191,0.35);
+  border-radius: 6px; height: 14px; text-align: center; color: #E6FFFA; font-size: 11px; }
+QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+  stop:0 #2DD4BF, stop:1 #0D9488); border-radius: 6px; }
+QProgressBar#overallbar { height: 18px; font-size: 12px; font-weight: 600; }
 QStatusBar { color: #A7D8CF; font-size: 13px; }
 QStatusBar::item { border: none; }
 QTableWidget { background: rgba(3,22,27,0.6); color: #E6FFFA; gridline-color: rgba(255,255,255,0.08); }
@@ -115,6 +123,16 @@ QComboBox, QSpinBox { background: rgba(3,22,27,0.7); border: 1px solid rgba(45,2
 YOUTUBE_RE = re.compile(r"^(https?://)?(www\.)?(youtube\.com/watch\?|youtu\.be/)")
 
 # ------------------------------------------------------------------ async helper
+
+
+# Active _AsyncRunner threads. A QThread with no Python reference is
+# garbage-collected immediately — and Qt ABORTS the process if a QThread
+# is destroyed while its thread is still running ("QThread: Destroyed
+# while thread '' is still running", exit 134). That is exactly what
+# killed the app on Paste: run_async() returned the runner, both callers
+# discarded it, CPython freed it at once. The set below holds every
+# runner until its `finished` signal fires, then drops it.
+_ACTIVE_RUNNERS: set["_AsyncRunner"] = set()
 
 
 class _AsyncRunner(QThread):
@@ -134,13 +152,36 @@ class _AsyncRunner(QThread):
 
 
 def run_async(fn, callback):
-    """Run ``fn`` off the GUI thread; call ``callback(result, error)`` on it."""
+    """Run ``fn`` off the GUI thread; call ``callback(result, error)`` on it.
+
+    The runner stays referenced in _ACTIVE_RUNNERS until it finishes, so
+    it can never be garbage-collected mid-flight.
+    """
     runner = _AsyncRunner(fn)
+    _ACTIVE_RUNNERS.add(runner)
     runner.done.connect(callback)
-    runner.done.connect(runner.deleteLater)
+    # `finished` fires after run() returns, so deleting then is safe.
     runner.finished.connect(runner.deleteLater)
+    runner.finished.connect(lambda: _ACTIVE_RUNNERS.discard(runner))
     runner.start()
     return runner
+
+
+def wait_for_async_runners(timeout_s: float = 5.0) -> None:
+    """Block (GUI thread) until in-flight async runners finish, or timeout.
+
+    Call before quitting so a runner is never destroyed mid-flight at
+    exit. Only waits for the THREAD to finish; queued `done` callbacks
+    are delivered afterwards by the event loop as usual.
+    """
+    import time
+
+    deadline = time.monotonic() + timeout_s
+    for runner in list(_ACTIVE_RUNNERS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        runner.wait(int(remaining * 1000))
 
 
 # ------------------------------------------------------------------ dialogs
@@ -302,21 +343,32 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.resize(1280, 720)
         self.state = StateStore()
-        self.engine = JobEngine(self.state)
+        # Real ffmpeg progress for cutting (time-based %); the engine
+        # falls back to the plain runner when no cut_runner is given.
+        self.engine = JobEngine(self.state, cut_runner=run_ffmpeg_with_progress)
         self.engine.job_changed.connect(self._on_job_changed)
         self.engine.part_changed.connect(self._on_part_changed)
+        self.engine.progress_changed.connect(self._on_progress_changed)
+        self.engine.overall_changed.connect(self._on_overall_changed)
         self.engine.log_entry.connect(self._on_log_entry)
         self.engine.request_upload.connect(self._on_request_upload)
         self._browser_window: BrowserWindow | None = None
         self._current_job: Job | None = None
         self._video_info: dict | None = None
         self._errors = 0
+        self._row_bars: dict[tuple[str, int], QProgressBar] = {}
         self._build_ui()
         self._refresh_page_pill()
         self._refresh_statusbar()
+        log_event("main window shown")
 
     # ------------------------------------------------------------ UI construction
     def closeEvent(self, event):  # noqa: N802
+        log_event("main window closing")
+        # Let any in-flight link-info/thumbnail fetch finish first so
+        # its thread is never destroyed mid-flight at exit (same abort
+        # as the Paste crash — see run_async).
+        wait_for_async_runners(timeout_s=5.0)
         # Tear the WebEngine browser down BEFORE the app goes away:
         # its view/page must be destroyed before its profile, or the
         # process segfaults at exit (see FacebookBrowser.shutdown).
@@ -395,7 +447,9 @@ class MainWindow(QMainWindow):
         self.sb_next = QLabel()
         self.sb_gemini = QLabel()
         self.sb_errors = QLabel()
-        for w in (self.sb_storage, self.sb_next, self.sb_gemini, self.sb_errors):
+        self.sb_log = QLabel("Log: app.log")
+        self.sb_log.setToolTip(f"Crash + activity log: {crash_log_path()}")
+        for w in (self.sb_storage, self.sb_next, self.sb_gemini, self.sb_errors, self.sb_log):
             self.statusbar.addPermanentWidget(w)
 
     def _build_left_card(self, card: QFrame):
@@ -409,11 +463,21 @@ class MainWindow(QMainWindow):
         self.link_edit = QLineEdit()
         self.link_edit.setPlaceholderText("https://www.youtube.com/watch?v=...")
         self.link_edit.returnPressed.connect(self._on_link_entered)
+        self.link_edit.textChanged.connect(self._on_link_text_changed)
         link_row.addWidget(self.link_edit, 1)
         paste = QPushButton("Paste")
         paste.setObjectName("primary")
         paste.clicked.connect(self._on_paste)
         link_row.addWidget(paste)
+        # Continue: the explicit step after pasting/typing a link. It
+        # validates the link and loads the video info (title, thumbnail,
+        # part count), then the rest of the flow is ready. Disabled
+        # until a link is present; Paste still auto-reads as before.
+        self.continue_btn = QPushButton("Continue")
+        self.continue_btn.setObjectName("primary")
+        self.continue_btn.setEnabled(False)
+        self.continue_btn.clicked.connect(self._on_link_entered)
+        link_row.addWidget(self.continue_btn)
         lay.addLayout(link_row)
 
         # preview row: 9:16 thumb + frame selection
@@ -504,6 +568,18 @@ class MainWindow(QMainWindow):
         lbl = QLabel("UPLOAD QUEUE — 1 PART / HOUR")
         lbl.setObjectName("lbl")
         lay.addWidget(lbl)
+        # Overall progress: which phase the job is in and how far along.
+        overall_row = QHBoxLayout()
+        overall_lbl = QLabel("OVERALL")
+        overall_lbl.setObjectName("lbl")
+        overall_row.addWidget(overall_lbl)
+        self.overall_bar = QProgressBar()
+        self.overall_bar.setObjectName("overallbar")
+        self.overall_bar.setRange(0, 100)
+        self.overall_bar.setValue(0)
+        self.overall_bar.setFormat("Idle — paste a link to begin")
+        overall_row.addWidget(self.overall_bar, 1)
+        lay.addLayout(overall_row)
         self.queue_list = QListWidget()
         lay.addWidget(self.queue_list, 1)
         start = QPushButton("▶   START AUTO UPLOAD")
@@ -514,7 +590,10 @@ class MainWindow(QMainWindow):
         self.report_box.setObjectName("report")
         self.report_box.setReadOnly(True)
         self.report_box.setMaximumHeight(110)
-        self.report_box.setText("REPORT: ready — paste a link to begin.")
+        self.report_box.setText(
+            "REPORT: ready — paste a link to begin.\n"
+            f"Log file (crashes + activity): {crash_log_path()}"
+        )
         lay.addWidget(self.report_box)
 
     # ------------------------------------------------------------ helpers
@@ -564,7 +643,12 @@ class MainWindow(QMainWindow):
         self.tags_row.addStretch(1)
 
     # ------------------------------------------------------------ link / slider
+    def _on_link_text_changed(self):
+        has_link = bool(self.link_edit.text().strip())
+        self.continue_btn.setEnabled(has_link)
+
     def _on_paste(self):
+        log_event("paste clicked")
         text = QApplication.clipboard().text().strip()
         if text:
             self.link_edit.setText(text)
@@ -577,15 +661,23 @@ class MainWindow(QMainWindow):
         if not YOUTUBE_RE.match(url):
             QMessageBox.warning(self, APP_NAME, "That does not look like a YouTube link.")
             return
+        log_event(f"continue/link entered: {url}")
+        self.continue_btn.setEnabled(False)
         self.vtitle.setText("Reading video info…")
         from downloader import extract_info
 
         run_async(lambda: extract_info(url), self._on_link_info)
 
     def _on_link_info(self, info, error):
+        self.continue_btn.setEnabled(bool(self.link_edit.text().strip()))
         if error or not info:
+            log_event(f"link info FAILED: {error}")
             self.vtitle.setText("Could not read that link — check the URL and try again.")
             return
+        log_event(
+            f"link info OK: {info.get('title', '')} "
+            f"({format_duration(info.get('duration', 0))})"
+        )
         self._video_info = info
         self.vtitle.setText(info.get("title", ""))
         self.vmeta.setText(
@@ -597,19 +689,30 @@ class MainWindow(QMainWindow):
         self._on_slider()
 
     def _fetch_thumb(self, url: str):
+        """Download the thumbnail and decode it — in a worker thread.
+
+        Returns a QImage, NOT a QPixmap: QPixmap is GUI-thread-only and
+        creating one off the GUI thread is undefined behaviour (it can
+        crash). QImage is thread-safe; the GUI thread converts it.
+        """
         import requests
 
         resp = requests.get(url, timeout=20)
         resp.raise_for_status()
-        pix = QPixmap()
-        pix.loadFromData(resp.content)
-        return pix
+        img = QImage()
+        img.loadFromData(resp.content)
+        return img
 
-    def _on_thumb(self, pix, error):
-        if pix and not pix.isNull():
+    def _on_thumb(self, img, error):
+        if error:
+            log_event(f"thumbnail fetch FAILED: {error}")
+            return
+        if img is not None and not img.isNull():
             self.thumb_label.setPixmap(
-                pix.scaled(100, 178, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                           Qt.TransformationMode.SmoothTransformation)
+                QPixmap.fromImage(img).scaled(
+                    100, 178, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
             )
 
     def _on_slider(self):
@@ -633,6 +736,7 @@ class MainWindow(QMainWindow):
         if not url or not YOUTUBE_RE.match(url):
             QMessageBox.warning(self, APP_NAME, "Paste a YouTube link first.")
             return
+        log_event(f"start clicked: {url}")
         if not self.state.selected_page:
             QMessageBox.information(
                 self, APP_NAME,
@@ -650,8 +754,33 @@ class MainWindow(QMainWindow):
         self.report_box.append(f"Job {job.id[:8]} started — downloading…")
         self._refresh_statusbar()
 
+    @staticmethod
+    def _part_progress_display(part) -> tuple[int, str]:
+        """(bar value 0-100, bar text) for one part's stage + progress."""
+        pct = max(0, min(100, int(getattr(part, "progress", 0) or 0)))
+        stage = getattr(part, "stage", "") or ""
+        status = part.status
+        if status == "scheduled":
+            return 100, "Scheduled ✓"
+        if status == "failed":
+            return pct, f"Failed — {part.error or ''}"[:40] if part.error else "Failed"
+        if stage == "upload":
+            return pct, f"Uploading {pct}%"
+        if stage == "cut":
+            return pct, f"Cutting {pct}%"
+        if stage == "download":
+            return pct, f"Downloading {pct}%"
+        if status == "cut":
+            return 100, "Cut ✓ — waiting for slot"
+        if status == "cutting":
+            return pct, f"Cutting {pct}%"
+        if status == "uploading":
+            return pct, f"Uploading {pct}%"
+        return 0, "Queued"
+
     def _rebuild_queue(self):
         self.queue_list.clear()
+        self._row_bars.clear()
         job = self._current_job
         if not job:
             return
@@ -667,9 +796,20 @@ class MainWindow(QMainWindow):
             play.clicked.connect(lambda _c, p=part: self._play_part(p))
             h.addWidget(play)
             h.addWidget(QLabel(str(part.no)))
+            mid = QVBoxLayout()
+            mid.setSpacing(2)
+            mid.setContentsMargins(0, 0, 0, 0)
             title = QLabel(part.title or f"Part {part.no}")
             title.setWordWrap(True)
-            h.addWidget(title, 1)
+            mid.addWidget(title)
+            value, text = self._part_progress_display(part)
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(value)
+            bar.setFormat(text)
+            mid.addWidget(bar)
+            self._row_bars[(job.id, part.no)] = bar
+            h.addLayout(mid, 1)
             try:
                 when = datetime.fromisoformat(part.scheduled_at).strftime("%H:%M")
             except ValueError:
@@ -685,6 +825,11 @@ class MainWindow(QMainWindow):
             )
             h.addWidget(badge)
             row.setLayout(h)
+            # The row is now two lines tall (title + progress bar), so
+            # the item needs an explicit size hint — otherwise the list
+            # keeps the default one-line height and the bar overlaps
+            # the title (the v1.1 screenshot showed exactly that).
+            item.setSizeHint(row.sizeHint())
             self.queue_list.addItem(item)
             self.queue_list.setItemWidget(item, row)
         if len(job.parts) > 5:
@@ -710,6 +855,36 @@ class MainWindow(QMainWindow):
     def _on_part_changed(self, job_id, part_no):
         self._rebuild_queue()
 
+    @Slot(str, object, str, int)
+    def _on_progress_changed(self, job_id, part_no, stage, pct):
+        """Live per-part progress: update the row's bar in place.
+
+        No list rebuild here — rebuilding on every progress tick would
+        flicker and churn. The bar is looked up from _row_bars; if the
+        part is not among the 5 shown rows, the value still lives on
+        the Part and appears on the next rebuild.
+        """
+        job = self._current_job
+        if job is None or job.id != job_id:
+            return
+        bar = self._row_bars.get((job_id, part_no))
+        if bar is None:
+            return
+        part = next((p for p in job.parts if p.no == part_no), None)
+        if part is None:
+            return
+        value, text = self._part_progress_display(part)
+        bar.setValue(value)
+        bar.setFormat(text)
+
+    @Slot(str, int, str)
+    def _on_overall_changed(self, job_id, pct, label):
+        job = self._current_job
+        if job is None or job.id != job_id:
+            return
+        self.overall_bar.setValue(max(0, min(100, int(pct))))
+        self.overall_bar.setFormat(label)
+
     @Slot(str, object, str, str, object, object)
     def _on_log_entry(self, job_id, part_no, status, detail, url, error):
         if error:
@@ -721,6 +896,12 @@ class MainWindow(QMainWindow):
             line += f" — ERROR: {error}"
         self.report_box.append(line)
         self._refresh_statusbar()
+
+    def _on_upload_step(self, step, detail):
+        """Browser upload step: report log + real upload progress."""
+        self.report_box.append(f"[{step}] {detail}")
+        log_event(f"upload step: {step} — {detail}")
+        self.engine.note_upload_step(step, detail)
 
     @Slot(object, object)
     def _on_request_upload(self, page, part):
@@ -736,7 +917,7 @@ class MainWindow(QMainWindow):
                 self.engine.deliver_upload_result
             )
             self._browser_window.browser.upload_step.connect(
-                lambda step, detail: self.report_box.append(f"[{step}] {detail}")
+                lambda step, detail: self._on_upload_step(step, detail)
             )
         return self._browser_window
 

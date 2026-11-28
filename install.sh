@@ -18,6 +18,12 @@ if ! command -v python3 >/dev/null 2>&1; then
     echo "ERROR: python3 is required (Debian/Kali: sudo apt-get install python3 python3-venv)"
     exit 1
 fi
+# 1b. Qt WebEngine system libraries — the pip PySide6-WebEngine needs
+# these at RUNTIME. Without them the embedded browser can crash on
+# first use (e.g. when Start opens the Facebook window). Non-fatal if
+# the install fails: the app still starts, but the browser may crash.
+echo "Installing Qt WebEngine system libraries (needs sudo)..."
+sudo apt-get install -y -qq libnss3 libnspr4 libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libxkbcommon0 libegl1 libgl1 libxcb1 2>/dev/null || echo "WARNING: some WebEngine system libraries could not be installed — the built-in browser may crash; the app log will say more."
 python3 -c "import venv" 2>/dev/null || {
     echo "python3-venv missing — installing (needs sudo)..."
     sudo apt-get install -y -qq python3-venv python3-full
@@ -41,10 +47,21 @@ ffmpeg -version | head -1
 
 # 4. Launcher ------------------------------------------------------------
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+# The launcher runs run.sh and, if the app exits non-zero (a crash),
+# prints the log path and waits — so a crash from the applications
+# menu is visible instead of vanishing silently.
 cat > "$HOME/.local/bin/yt-to-fb-publisher" <<EOF
 #!/usr/bin/env bash
 # Launcher for YT to FB Publisher-Faruk
-exec "$(pwd)/.venv/bin/python" "$(pwd)/main.py" "\$@"
+"$(pwd)/run.sh" "\$@"
+code=\$?
+if [ \$code -ne 0 ]; then
+    echo ""
+    echo "The app exited with code \$code (it may have crashed)."
+    echo "Crash + activity log: \$HOME/.config/yt-to-fb-publisher/app.log"
+    read -rp "Press Enter to close this window..."
+fi
+exit \$code
 EOF
 chmod +x "$HOME/.local/bin/yt-to-fb-publisher"
 
@@ -55,7 +72,7 @@ Name=YT to FB Publisher-Faruk
 Comment=YouTube to Facebook auto parts publisher
 Exec=$HOME/.local/bin/yt-to-fb-publisher
 Icon=video
-Terminal=false
+Terminal=true
 Categories=AudioVideo;Video;
 EOF
 

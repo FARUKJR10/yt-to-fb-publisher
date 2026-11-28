@@ -130,6 +130,46 @@ def thumbnail_filter(part_no: int, font_file: str = FONT_FILE) -> str:
 
 # ---------------------------------------------------------------- probe
 
+def run_ffmpeg_with_progress(cmd, total_s: float, progress_cb, timeout=None):
+    """Run an ffmpeg cut command, calling ``progress_cb(pct)`` live.
+
+    Adds ``-progress pipe:1`` so ffmpeg reports ``out_time_ms`` as it
+    encodes; pct = encoded time / total part time. This is REAL progress
+    (bytes/seconds actually encoded), not a timer animation. Returns an
+    object with ``returncode`` and ``stderr`` like subprocess.run.
+    """
+    from types import SimpleNamespace
+
+    if total_s <= 0:
+        raise ValueError("total_s must be > 0")
+    argv = list(cmd)
+    # Insert the progress flags before the output path (last arg).
+    argv[-1:-1] = ["-progress", "pipe:1", "-nostats"]
+    proc = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    last_pct = -1
+    try:
+        # readline() (not `for line in proc.stdout`) so progress lines
+        # arrive as ffmpeg writes them instead of waiting for a buffer.
+        for line in iter(proc.stdout.readline, ""):
+            line = line.strip()
+            if line.startswith("out_time_ms="):
+                try:
+                    ms = float(line.split("=", 1)[1])
+                except ValueError:
+                    continue
+                pct = max(0, min(100, int(ms / 1_000_000 / total_s * 100)))
+                if pct != last_pct:
+                    last_pct = pct
+                    progress_cb(pct)
+    finally:
+        _, stderr = proc.communicate(timeout=timeout)
+    if proc.returncode == 0 and last_pct < 100:
+        progress_cb(100)
+    return SimpleNamespace(returncode=proc.returncode, stderr=stderr or "")
+
+
 def probe_duration(path: str | Path) -> float:
     """Video duration in seconds via ffprobe (raises on failure)."""
     cmd = [

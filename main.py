@@ -16,10 +16,14 @@ import sys
 from PySide6.QtWidgets import QApplication
 
 from config import APP_NAME, ensure_dirs
+from crashlog import init_crash_logging
 from ui import MainWindow
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Crash logging FIRST: a silent crash (menu launch, no terminal)
+    # must still leave a traceback + lifecycle log behind.
+    init_crash_logging()
     ensure_dirs()
     app = QApplication(argv or sys.argv)
     app.setApplicationName(APP_NAME)
