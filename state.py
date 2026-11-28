@@ -1,0 +1,168 @@
+"""Persistent state — JSON file under ~/.config/yt-to-fb-publisher/.
+
+What is remembered across restarts:
+* the selected Facebook Page (picked once, always used afterwards),
+* the job queue and per-part status,
+* the report log (cut / uploaded / published URL / errors),
+* settings: Gemini API key, part length, crop position.
+
+Writes are atomic (temp file + rename) so a power cut cannot corrupt
+the state file. The state file lives under CONFIG_DIR — the same
+directory tree the WebEngine profile (login cookies) lives in — and
+cleanup.py forbids deleting anything under it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+from pathlib import Path
+
+from config import (
+    DEFAULT_CROP,
+    DEFAULT_PART_LENGTH_MIN,
+    STATE_FILE,
+)
+
+
+def _default_state() -> dict:
+    return {
+        "version": 1,
+        "gemini_api_key": "",
+        "part_length_min": DEFAULT_PART_LENGTH_MIN,
+        "crop_position": DEFAULT_CROP,
+        "selected_page": None,  # {"id": str, "name": str, "url": str}
+        "jobs": [],  # list of job dicts (see worker.Job.to_dict)
+        "report": [],  # list of {time, job_id, part_no, status, detail, url, error}
+    }
+
+
+class StateStore:
+    """Small atomic JSON store. Safe to construct with a test path."""
+
+    def __init__(self, path: str | Path = STATE_FILE):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self.data: dict = _default_state()
+        self.load()
+
+    # ------------------------------------------------------------ io
+    def load(self) -> None:
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                merged = _default_state()
+                merged.update(loaded)
+                self.data = merged
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            self.data = _default_state()
+
+    def save(self) -> None:
+        # Thread-safe: the engine thread saves reports while the GUI
+        # thread saves settings. A lock + a unique temp name per write
+        # make the atomic rename race-free.
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.path.parent), prefix=self.path.name + ".", suffix=".tmp"
+            )
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(self.data, fh, ensure_ascii=False, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.path)
+            except BaseException:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+    # ------------------------------------------------------------ settings
+    @property
+    def gemini_api_key(self) -> str:
+        return self.data.get("gemini_api_key", "")
+
+    @gemini_api_key.setter
+    def gemini_api_key(self, value: str) -> None:
+        self.data["gemini_api_key"] = value.strip()
+        self.save()
+
+    @property
+    def part_length_min(self) -> int:
+        return int(self.data.get("part_length_min", DEFAULT_PART_LENGTH_MIN))
+
+    @part_length_min.setter
+    def part_length_min(self, value: int) -> None:
+        self.data["part_length_min"] = int(value)
+        self.save()
+
+    @property
+    def crop_position(self) -> str:
+        return self.data.get("crop_position", DEFAULT_CROP)
+
+    @crop_position.setter
+    def crop_position(self, value: str) -> None:
+        self.data["crop_position"] = value
+        self.save()
+
+    # ------------------------------------------------------------ Page selection
+    @property
+    def selected_page(self) -> dict | None:
+        """The ONE Page uploads go to — None until the owner picks one."""
+        return self.data.get("selected_page")
+
+    def select_page(self, page_id: str, name: str, url: str) -> None:
+        """Remember the owner's Page choice (persists across restarts)."""
+        self.data["selected_page"] = {
+            "id": page_id,
+            "name": name,
+            "url": url,
+        }
+        self.save()
+
+    def clear_page(self) -> None:
+        self.data["selected_page"] = None
+        self.save()
+
+    # ------------------------------------------------------------ jobs / report
+    def upsert_job(self, job: dict) -> None:
+        jobs = self.data["jobs"]
+        for i, existing in enumerate(jobs):
+            if existing.get("id") == job.get("id"):
+                jobs[i] = job
+                break
+        else:
+            jobs.append(job)
+        self.save()
+
+    def add_report(
+        self,
+        job_id: str,
+        part_no: int | None,
+        status: str,
+        detail: str = "",
+        url: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        from datetime import datetime
+
+        self.data["report"].append(
+            {
+                "time": datetime.now().isoformat(timespec="seconds"),
+                "job_id": job_id,
+                "part_no": part_no,
+                "status": status,
+                "detail": detail,
+                "url": url,
+                "error": error,
+            }
+        )
+        # Keep the log bounded so the file never grows without limit.
+        self.data["report"] = self.data["report"][-2000:]
+        self.save()

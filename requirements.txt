@@ -1,0 +1,7 @@
+# YT to FB Publisher-Faruk — Linux v1 dependencies
+# Install into the project venv:  .venv/bin/pip install -r requirements.txt
+PySide6>=6.6
+yt-dlp>=2024.1.1
+requests>=2.31
+# Test-only (not needed to run the app):
+pytest>=8.0

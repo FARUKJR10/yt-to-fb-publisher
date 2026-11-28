@@ -1,0 +1,773 @@
+"""Main window — follows Design 6 (Dark Glassmorphism Teal, ui-06).
+
+Layout mirrors the approved mockup: header with logo + Page pill,
+left card (link, 9:16 preview frame selection, part-length slider with
+live part count, hashtags), right card (upload queue with per-clip Play
+buttons, START AUTO UPLOAD, report), status bar.
+
+The Facebook browser lives in its own window (Facebook Login button)
+but is created lazily and hidden so uploads can run without it open.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QClipboard, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from config import (
+    APP_NAME,
+    CACHE_DIR,
+    CROP_POSITIONS,
+    DEFAULT_CROP,
+    MAX_PART_LENGTH_MIN,
+    MIN_PART_LENGTH_MIN,
+    PART_LENGTH_STEP_MIN,
+    WEBENGINE_PROFILE_DIR,
+)
+from parts import format_duration, part_count
+from player import ClipPlayerDialog
+from state import StateStore
+from uploader import QT_AVAILABLE as BROWSER_OK
+from uploader import FacebookBrowser
+from worker import Job, JobEngine
+
+# ------------------------------------------------------------------ styling
+TEAL = "#2DD4BF"
+TEAL_DARK = "#0E7490"
+MUTED = "#7FB5AC"
+TEXT = "#E6FFFA"
+TEXT_DIM = "#A7D8CF"
+
+QSS = """
+QMainWindow, QDialog { background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+  stop:0 #03161B, stop:0.55 #062A31, stop:1 #04222B); }
+QWidget { color: #E6FFFA; font-family: 'Segoe UI', Arial, sans-serif; }
+QLabel#lbl { font-size: 11px; letter-spacing: 2px; color: #7FB5AC; }
+QLabel#title { font-size: 23px; font-weight: 700; }
+QLabel#sub { color: #7FB5AC; font-size: 13px; }
+QLabel#vtitle { font-size: 16px; font-weight: 600; }
+QLabel#vmeta { color: #7FB5AC; font-size: 13px; }
+QLabel#bignum { font-size: 34px; font-weight: 800; color: #2DD4BF; }
+QLabel#chip { background: rgba(45,212,191,0.10); border: 1px solid rgba(45,212,191,0.30);
+  color: #5EEAD4; border-radius: 12px; padding: 4px 10px; font-size: 12px; }
+QFrame#card { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 18px; }
+QLineEdit { background: rgba(3,22,27,0.7); border: 1px solid rgba(45,212,191,0.45);
+  border-radius: 10px; color: #E6FFFA; padding: 12px 14px; font-size: 14px; }
+QPushButton#primary { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+  stop:0 #2DD4BF, stop:1 #14B8A6); color: #03211D; border: none; border-radius: 10px;
+  padding: 12px 22px; font-weight: 700; font-size: 14px; }
+QPushButton#primary:hover { background: #2DD4BF; }
+QPushButton#bigstart { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+  stop:0 #2DD4BF, stop:1 #0D9488); color: #03211D; border: none; border-radius: 12px;
+  padding: 15px; font-size: 16px; font-weight: 800; }
+QPushButton#ghost { background: rgba(45,212,191,0.10); border: 1px solid rgba(45,212,191,0.45);
+  color: #5EEAD4; border-radius: 18px; padding: 7px 16px; font-size: 13px; font-weight: 600; }
+QPushButton#framebtn { background: rgba(255,255,255,0.06); border: 2px solid rgba(255,255,255,0.15);
+  color: #BFEDE4; border-radius: 8px; padding: 8px 4px; font-size: 11px; }
+QPushButton#framebtn:checked { border-color: #2DD4BF; background: rgba(45,212,191,0.18); }
+QPushButton#playbtn { background: rgba(45,212,191,0.15); border: 1px solid rgba(45,212,191,0.5);
+  color: #5EEAD4; border-radius: 16px; font-size: 12px; }
+QListWidget { background: transparent; border: none; outline: none; }
+QListWidget::item { border-bottom: 1px solid rgba(255,255,255,0.07); }
+QTextEdit#report { background: rgba(3,22,27,0.6); border: 1px solid rgba(45,212,191,0.25);
+  border-radius: 12px; padding: 10px 14px; font-size: 13px; color: #A7D8CF; }
+QSlider::groove:horizontal { height: 8px; border-radius: 4px; background: rgba(255,255,255,0.12); }
+QSlider::handle:horizontal { width: 20px; height: 20px; margin: -6px 0;
+  border-radius: 10px; background: #2DD4BF; border: 3px solid #062A31; }
+QSlider::sub-page:horizontal { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+  stop:0 #2DD4BF, stop:1 #22D3EE); border-radius: 4px; }
+QStatusBar { color: #A7D8CF; font-size: 13px; }
+QStatusBar::item { border: none; }
+QTableWidget { background: rgba(3,22,27,0.6); color: #E6FFFA; gridline-color: rgba(255,255,255,0.08); }
+QHeaderView::section { background: rgba(45,212,191,0.15); color: #5EEAD4; border: none; padding: 6px; }
+QComboBox, QSpinBox { background: rgba(3,22,27,0.7); border: 1px solid rgba(45,212,191,0.45);
+  border-radius: 8px; padding: 8px; color: #E6FFFA; }
+"""
+
+YOUTUBE_RE = re.compile(r"^(https?://)?(www\.)?(youtube\.com/watch\?|youtu\.be/)")
+
+# ------------------------------------------------------------------ async helper
+
+
+class _AsyncRunner(QThread):
+    """Run ``fn`` in a thread, deliver the result via ``done`` (GUI thread)."""
+
+    done = Signal(object, object)  # result, error
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def run(self):  # noqa: N802
+        try:
+            self.done.emit(self._fn(), None)
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit(None, exc)
+
+
+def run_async(fn, callback):
+    """Run ``fn`` off the GUI thread; call ``callback(result, error)`` on it."""
+    runner = _AsyncRunner(fn)
+    runner.done.connect(callback)
+    runner.done.connect(runner.deleteLater)
+    runner.finished.connect(runner.deleteLater)
+    runner.start()
+    return runner
+
+
+# ------------------------------------------------------------------ dialogs
+
+
+class PagePickerDialog(QDialog):
+    """Pick the ONE Facebook Page uploads go to."""
+
+    def __init__(self, pages: list[dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Select Facebook Page")
+        self.setMinimumSize(420, 320)
+        self.pages = pages
+        self.selected: dict | None = None
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Your Pages — pick ONE. The app remembers it."))
+        self.list = QListWidget()
+        for p in pages:
+            self.list.addItem(QListWidgetItem(f"{p['name']}  ({p['id']})"))
+        self.list.itemDoubleClicked.connect(self._accept)
+        layout.addWidget(self.list)
+        btn = QPushButton("Select this Page")
+        btn.setObjectName("primary")
+        btn.clicked.connect(self._accept)
+        layout.addWidget(btn)
+
+    def _accept(self):
+        row = self.list.currentRow()
+        if row < 0:
+            return
+        self.selected = self.pages[row]
+        self.accept()
+
+
+class ReportDialog(QDialog):
+    """Full report log: per-part status, published URLs, errors."""
+
+    def __init__(self, report: list[dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Report")
+        self.resize(820, 480)
+        layout = QVBoxLayout(self)
+        table = QTableWidget(len(report), 6)
+        table.setHorizontalHeaderLabels(["Time", "Job", "Part", "Status", "Detail", "URL / Error"])
+        for i, row in enumerate(report):
+            vals = [
+                row.get("time", ""),
+                (row.get("job_id") or "")[:8],
+                str(row.get("part_no") or ""),
+                row.get("status", ""),
+                row.get("detail", ""),
+                row.get("url") or row.get("error") or "",
+            ]
+            for j, v in enumerate(vals):
+                table.setItem(i, j, QTableWidgetItem(v))
+        table.resizeColumnsToContents()
+        layout.addWidget(table)
+
+
+class SettingsDialog(QDialog):
+    """Gemini API key + defaults."""
+
+    def __init__(self, state: StateStore, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self.setWindowTitle("Settings")
+        self.setMinimumSize(420, 260)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Gemini API key (BYOK — used for titles/hashtags):"))
+        self.key_edit = QLineEdit(state.gemini_api_key)
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText("Paste your Gemini API key (optional)")
+        layout.addWidget(self.key_edit)
+        layout.addWidget(QLabel("Default part length (minutes):"))
+        self.len_spin = QSpinBox()
+        self.len_spin.setRange(MIN_PART_LENGTH_MIN, MAX_PART_LENGTH_MIN)
+        self.len_spin.setSingleStep(PART_LENGTH_STEP_MIN)
+        self.len_spin.setValue(state.part_length_min)
+        layout.addWidget(self.len_spin)
+        layout.addWidget(QLabel("Default 9:16 crop position:"))
+        self.crop_combo = QComboBox()
+        self.crop_combo.addItems(list(CROP_POSITIONS))
+        self.crop_combo.setCurrentText(state.crop_position)
+        layout.addWidget(self.crop_combo)
+        save = QPushButton("Save")
+        save.setObjectName("primary")
+        save.clicked.connect(self._save)
+        layout.addWidget(save)
+
+    def _save(self):
+        self.state.gemini_api_key = self.key_edit.text()
+        self.state.part_length_min = self.len_spin.value()
+        self.state.crop_position = self.crop_combo.currentText()
+        self.accept()
+
+
+# ------------------------------------------------------------------ browser window
+
+
+class BrowserWindow(QMainWindow):
+    """The built-in Facebook browser (login + Page selection)."""
+
+    def __init__(self, state: StateStore, on_pages, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self._on_pages = on_pages
+        self.setWindowTitle(f"{APP_NAME} — Facebook")
+        self.resize(1000, 700)
+        self.browser = FacebookBrowser(WEBENGINE_PROFILE_DIR, self)
+        self.browser.pages_found.connect(self._on_pages)
+        self.browser.login_checked.connect(self._on_login_checked)
+        self.setCentralWidget(self.browser)
+        bar = self.addToolBar("Facebook")
+        for label, fn in [
+            ("◀ Back", self.browser.view.back),
+            ("Forward ▶", self.browser.view.forward),
+            ("⟳ Reload", self.browser.view.reload),
+            ("Facebook home", self.browser.open_facebook),
+            ("List my Pages", self.browser.list_pages),
+        ]:
+            btn = QPushButton(label)
+            btn.setObjectName("ghost")
+            btn.clicked.connect(fn)
+            bar.addWidget(btn)
+        self.statusBar().showMessage("Log into Facebook once — the session stays saved.")
+        # Child timer (not a bare singleShot): if the window is closed
+        # before it fires, the timer dies with it instead of calling
+        # check_login() on a deleted browser.
+        self._login_timer = QTimer(self)
+        self._login_timer.setSingleShot(True)
+        self._login_timer.timeout.connect(self.browser.check_login)
+
+    def _on_login_checked(self, logged_in):
+        if logged_in is True:
+            self.statusBar().showMessage("Facebook: logged in ✓")
+        elif logged_in is False:
+            self.statusBar().showMessage("Facebook: not logged in — log in here.")
+        else:
+            self.statusBar().showMessage("Facebook: login state unknown.")
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._login_timer.start(1200)
+
+    def closeEvent(self, event):  # noqa: N802
+        # Destroy the WebEngine view/page BEFORE its profile (see
+        # FacebookBrowser.shutdown) — otherwise the process segfaults
+        # at exit.
+        self.browser.shutdown()
+        super().closeEvent(event)
+
+
+# ------------------------------------------------------------------ main window
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1280, 720)
+        self.state = StateStore()
+        self.engine = JobEngine(self.state)
+        self.engine.job_changed.connect(self._on_job_changed)
+        self.engine.part_changed.connect(self._on_part_changed)
+        self.engine.log_entry.connect(self._on_log_entry)
+        self.engine.request_upload.connect(self._on_request_upload)
+        self._browser_window: BrowserWindow | None = None
+        self._current_job: Job | None = None
+        self._video_info: dict | None = None
+        self._errors = 0
+        self._build_ui()
+        self._refresh_page_pill()
+        self._refresh_statusbar()
+
+    # ------------------------------------------------------------ UI construction
+    def closeEvent(self, event):  # noqa: N802
+        # Tear the WebEngine browser down BEFORE the app goes away:
+        # its view/page must be destroyed before its profile, or the
+        # process segfaults at exit (see FacebookBrowser.shutdown).
+        if self._browser_window is not None:
+            bw = self._browser_window
+            self._browser_window = None
+            bw.close()
+            bw.deleteLater()
+        self.engine.stop()
+        super().closeEvent(event)
+
+    def _build_ui(self):
+        self.setStyleSheet(QSS)
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(22, 16, 22, 14)
+        root.setSpacing(18)
+
+        # ---- top bar
+        top = QHBoxLayout()
+        logo = QLabel("▶")
+        logo.setFixedSize(48, 48)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #2DD4BF, stop:1 #0E7490);"
+            "border-radius: 14px; font-size: 22px; font-weight: 800; color: #03211D;"
+        )
+        top.addWidget(logo)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        t = QLabel('YT to FB <span style="color:#2DD4BF">Publisher-Faruk</span>')
+        t.setObjectName("title")
+        title_box.addWidget(t)
+        sub = QLabel("YouTube → Facebook • Auto Parts Publisher")
+        sub.setObjectName("sub")
+        title_box.addWidget(sub)
+        top.addLayout(title_box)
+        top.addStretch(1)
+        for label, fn in [
+            ("Facebook Login", self._open_browser),
+            ("Report", self._open_report),
+            ("Settings", self._open_settings),
+        ]:
+            b = QPushButton(label)
+            b.setObjectName("ghost")
+            b.clicked.connect(fn)
+            top.addWidget(b)
+        self.page_pill = QLabel("● Facebook not connected")
+        self.page_pill.setObjectName("ghost")
+        self.page_pill.setStyleSheet(
+            "background: rgba(45,212,191,0.12); border: 1px solid rgba(45,212,191,0.5);"
+            "color: #5EEAD4; border-radius: 18px; padding: 7px 16px; font-size: 13px; font-weight: 600;"
+        )
+        top.addWidget(self.page_pill)
+        root.addLayout(top)
+
+        # ---- two cards
+        grid = QHBoxLayout()
+        grid.setSpacing(22)
+        left = QFrame()
+        left.setObjectName("card")
+        left.setMinimumWidth(560)
+        self._build_left_card(left)
+        grid.addWidget(left, 1)
+        right = QFrame()
+        right.setObjectName("card")
+        self._build_right_card(right)
+        grid.addWidget(right, 1)
+        root.addLayout(grid, 1)
+
+        # ---- status bar
+        self.statusbar = QStatusBar()
+        self.setStatusBar(self.statusbar)
+        self.sb_storage = QLabel()
+        self.sb_next = QLabel()
+        self.sb_gemini = QLabel()
+        self.sb_errors = QLabel()
+        for w in (self.sb_storage, self.sb_next, self.sb_gemini, self.sb_errors):
+            self.statusbar.addPermanentWidget(w)
+
+    def _build_left_card(self, card: QFrame):
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(12)
+        lbl = QLabel("YOUTUBE VIDEO LINK")
+        lbl.setObjectName("lbl")
+        lay.addWidget(lbl)
+        link_row = QHBoxLayout()
+        self.link_edit = QLineEdit()
+        self.link_edit.setPlaceholderText("https://www.youtube.com/watch?v=...")
+        self.link_edit.returnPressed.connect(self._on_link_entered)
+        link_row.addWidget(self.link_edit, 1)
+        paste = QPushButton("Paste")
+        paste.setObjectName("primary")
+        paste.clicked.connect(self._on_paste)
+        link_row.addWidget(paste)
+        lay.addLayout(link_row)
+
+        # preview row: 9:16 thumb + frame selection
+        prev = QHBoxLayout()
+        prev.setSpacing(16)
+        thumb_wrap = QWidget()
+        thumb_wrap.setFixedSize(100, 178)
+        self.thumb_label = QLabel(thumb_wrap)
+        self.thumb_label.setGeometry(0, 0, 100, 178)
+        self.thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumb_label.setText("9:16\npreview")
+        self.thumb_label.setStyleSheet(
+            "background: qlineargradient(160deg, #0E7490, #134E4A 60%, #0F766E);"
+            "border: 1px solid rgba(45,212,191,0.4); border-radius: 12px; color: #BFEDE4;"
+        )
+        badge = QLabel("9:16", thumb_wrap)
+        badge.setGeometry(8, 8, 34, 20)
+        badge.setStyleSheet(
+            "background: #2DD4BF; color: #03211D; border-radius: 6px;"
+            "font-size: 11px; font-weight: 800;"
+        )
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.raise_()
+        prev.addWidget(thumb_wrap)
+
+        frames = QVBoxLayout()
+        frames.setSpacing(8)
+        ft = QLabel("<b>Preview frame selection</b> — pick which part of the frame shows in 9:16 vertical.")
+        ft.setWordWrap(True)
+        frames.addWidget(ft)
+        frow = QHBoxLayout()
+        self.frame_group = QButtonGroup(self)
+        self.frame_group.setExclusive(True)
+        for pos in CROP_POSITIONS:
+            b = QPushButton(pos.capitalize() + (" ✓" if pos == self.state.crop_position else ""))
+            b.setObjectName("framebtn")
+            b.setCheckable(True)
+            b.setChecked(pos == self.state.crop_position)
+            b.clicked.connect(lambda _c, p=pos: self._on_crop(p))
+            self.frame_group.addButton(b)
+            frow.addWidget(b)
+        frames.addLayout(frow)
+        hint = QLabel("Drag the frame left / right to adjust the crop before cutting.")
+        hint.setObjectName("sub")
+        frames.addWidget(hint)
+        frames.addStretch(1)
+        prev.addLayout(frames, 1)
+        lay.addLayout(prev)
+
+        self.vtitle = QLabel("Paste a YouTube link to begin")
+        self.vtitle.setObjectName("vtitle")
+        self.vtitle.setWordWrap(True)
+        lay.addWidget(self.vtitle)
+        self.vmeta = QLabel("Long video (1–3 hours) • 1080p • High quality")
+        self.vmeta.setObjectName("vmeta")
+        lay.addWidget(self.vmeta)
+
+        # part-length slider
+        sl_lbl = QLabel("PART LENGTH")
+        sl_lbl.setObjectName("lbl")
+        lay.addWidget(sl_lbl)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(MIN_PART_LENGTH_MIN, MAX_PART_LENGTH_MIN)
+        self.slider.setSingleStep(PART_LENGTH_STEP_MIN)
+        self.slider.setPageStep(PART_LENGTH_STEP_MIN)
+        self.slider.setValue(self.state.part_length_min)
+        self.slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.slider.setTickInterval(PART_LENGTH_STEP_MIN)
+        self.slider.valueChanged.connect(self._on_slider)
+        lay.addWidget(self.slider)
+        ticks = QHBoxLayout()
+        for m in range(MIN_PART_LENGTH_MIN, MAX_PART_LENGTH_MIN + 1, PART_LENGTH_STEP_MIN):
+            lab = QLabel(f"{m} min")
+            lab.setObjectName("sub")
+            ticks.addWidget(lab)
+        lay.addLayout(ticks)
+        self.bignum = QLabel("— parts")
+        self.bignum.setObjectName("bignum")
+        lay.addWidget(self.bignum)
+        self.tags_row = QHBoxLayout()
+        lay.addLayout(self.tags_row)
+        lay.addStretch(1)
+
+    def _build_right_card(self, card: QFrame):
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(12)
+        lbl = QLabel("UPLOAD QUEUE — 1 PART / HOUR")
+        lbl.setObjectName("lbl")
+        lay.addWidget(lbl)
+        self.queue_list = QListWidget()
+        lay.addWidget(self.queue_list, 1)
+        start = QPushButton("▶   START AUTO UPLOAD")
+        start.setObjectName("bigstart")
+        start.clicked.connect(self._on_start)
+        lay.addWidget(start)
+        self.report_box = QTextEdit()
+        self.report_box.setObjectName("report")
+        self.report_box.setReadOnly(True)
+        self.report_box.setMaximumHeight(110)
+        self.report_box.setText("REPORT: ready — paste a link to begin.")
+        lay.addWidget(self.report_box)
+
+    # ------------------------------------------------------------ helpers
+    def _refresh_page_pill(self):
+        page = self.state.selected_page
+        if page:
+            self.page_pill.setText(f"● {page['name']} connected")
+        else:
+            self.page_pill.setText("● Facebook Page not selected")
+
+    def _refresh_statusbar(self):
+        total = 0
+        try:
+            for p in CACHE_DIR.rglob("*"):
+                if p.is_file():
+                    total += p.stat().st_size
+        except OSError:
+            pass
+        self.sb_storage.setText(f"Storage: {total / 1e9:.1f} GB • Auto-cleanup ON")
+        nxt = None
+        if self._current_job:
+            for part in self._current_job.parts:
+                if part.status in ("cut", "pending"):
+                    nxt = part
+                    break
+        if nxt is not None:
+            try:
+                when = datetime.fromisoformat(nxt.scheduled_at).strftime("%H:%M")
+                self.sb_next.setText(f"Next upload: Part {nxt.no} at {when}")
+            except ValueError:
+                self.sb_next.setText("Next upload: —")
+        else:
+            self.sb_next.setText("Next upload: —")
+        key = "connected" if self.state.gemini_api_key else "no key — fallback titles"
+        self.sb_gemini.setText(f"Gemini: {key}")
+        self.sb_errors.setText(f"Errors: {self._errors}")
+
+    def _set_tags(self, tags: list[str]):
+        while self.tags_row.count():
+            item = self.tags_row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for t in tags[:6]:
+            chip = QLabel(t)
+            chip.setObjectName("chip")
+            self.tags_row.addWidget(chip)
+        self.tags_row.addStretch(1)
+
+    # ------------------------------------------------------------ link / slider
+    def _on_paste(self):
+        text = QApplication.clipboard().text().strip()
+        if text:
+            self.link_edit.setText(text)
+        self._on_link_entered()
+
+    def _on_link_entered(self):
+        url = self.link_edit.text().strip()
+        if not url:
+            return
+        if not YOUTUBE_RE.match(url):
+            QMessageBox.warning(self, APP_NAME, "That does not look like a YouTube link.")
+            return
+        self.vtitle.setText("Reading video info…")
+        from downloader import extract_info
+
+        run_async(lambda: extract_info(url), self._on_link_info)
+
+    def _on_link_info(self, info, error):
+        if error or not info:
+            self.vtitle.setText("Could not read that link — check the URL and try again.")
+            return
+        self._video_info = info
+        self.vtitle.setText(info.get("title", ""))
+        self.vmeta.setText(
+            f"{format_duration(info.get('duration', 0))} • 1080p • High quality"
+        )
+        thumb = info.get("thumbnail", "")
+        if thumb:
+            run_async(lambda: self._fetch_thumb(thumb), self._on_thumb)
+        self._on_slider()
+
+    def _fetch_thumb(self, url: str):
+        import requests
+
+        resp = requests.get(url, timeout=20)
+        resp.raise_for_status()
+        pix = QPixmap()
+        pix.loadFromData(resp.content)
+        return pix
+
+    def _on_thumb(self, pix, error):
+        if pix and not pix.isNull():
+            self.thumb_label.setPixmap(
+                pix.scaled(100, 178, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                           Qt.TransformationMode.SmoothTransformation)
+            )
+
+    def _on_slider(self):
+        mins = self.slider.value()
+        self.state.part_length_min = mins
+        if self._video_info:
+            n = part_count(self._video_info.get("duration", 0), mins * 60)
+            dur = format_duration(self._video_info.get("duration", 0))
+            self.bignum.setText(f"{n} parts  •  {dur} ÷ {mins} min")
+        else:
+            self.bignum.setText(f"{mins} min / part — paste a link to count parts")
+
+    def _on_crop(self, pos: str):
+        self.state.crop_position = pos
+        for b in self.frame_group.buttons():
+            b.setText(b.text().replace(" ✓", "") + (" ✓" if b.isChecked() else ""))
+
+    # ------------------------------------------------------------ start / engine
+    def _on_start(self):
+        url = self.link_edit.text().strip()
+        if not url or not YOUTUBE_RE.match(url):
+            QMessageBox.warning(self, APP_NAME, "Paste a YouTube link first.")
+            return
+        if not self.state.selected_page:
+            QMessageBox.information(
+                self, APP_NAME,
+                "Pick your Facebook Page first — the Facebook window will open.\n"
+                "Log in once, click 'List my Pages', and select one Page.",
+            )
+            self._open_browser()
+            return
+        if not self._video_info or self._video_info.get("webpage_url", "") not in url:
+            # Info not loaded yet — still start; the engine downloads anyway.
+            pass
+        job = self.engine.add_job(url, self.slider.value() * 60, self.state.crop_position)
+        self._current_job = job
+        self._rebuild_queue()
+        self.report_box.append(f"Job {job.id[:8]} started — downloading…")
+        self._refresh_statusbar()
+
+    def _rebuild_queue(self):
+        self.queue_list.clear()
+        job = self._current_job
+        if not job:
+            return
+        shown = job.parts[:5]
+        for part in shown:
+            item = QListWidgetItem()
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(2, 6, 2, 6)
+            play = QPushButton("▶")
+            play.setObjectName("playbtn")
+            play.setFixedSize(32, 32)
+            play.clicked.connect(lambda _c, p=part: self._play_part(p))
+            h.addWidget(play)
+            h.addWidget(QLabel(str(part.no)))
+            title = QLabel(part.title or f"Part {part.no}")
+            title.setWordWrap(True)
+            h.addWidget(title, 1)
+            try:
+                when = datetime.fromisoformat(part.scheduled_at).strftime("%H:%M")
+            except ValueError:
+                when = ""
+            h.addWidget(QLabel(when))
+            badge = QLabel(part.status.capitalize())
+            badge.setStyleSheet(
+                "background: rgba(45,212,191,0.15); color: #5EEAD4;"
+                "border-radius: 12px; padding: 4px 10px; font-size: 12px;"
+                if part.status in ("scheduled", "cut") else
+                "background: rgba(255,255,255,0.08); color: #A7D8CF;"
+                "border-radius: 12px; padding: 4px 10px; font-size: 12px;"
+            )
+            h.addWidget(badge)
+            row.setLayout(h)
+            self.queue_list.addItem(item)
+            self.queue_list.setItemWidget(item, row)
+        if len(job.parts) > 5:
+            item = QListWidgetItem(f"{len(job.parts) - 5} more parts queued")
+            self.queue_list.addItem(item)
+
+    def _play_part(self, part):
+        if part.file and Path(part.file).exists():
+            dlg = ClipPlayerDialog(part.file, part.title, self)
+            dlg.exec()
+        else:
+            QMessageBox.information(self, APP_NAME, "This part has not been cut yet.")
+
+    # ------------------------------------------------------------ engine slots
+    @Slot(object)
+    def _on_job_changed(self, job):
+        if self._current_job is None or job.id == self._current_job.id:
+            self._current_job = job
+        self._rebuild_queue()
+        self._refresh_statusbar()
+
+    @Slot(str, int)
+    def _on_part_changed(self, job_id, part_no):
+        self._rebuild_queue()
+
+    @Slot(str, object, str, str, object, object)
+    def _on_log_entry(self, job_id, part_no, status, detail, url, error):
+        if error:
+            self._errors += 1
+        line = f"[{status}] {detail}"
+        if url:
+            line += f" — {url}"
+        if error:
+            line += f" — ERROR: {error}"
+        self.report_box.append(line)
+        self._refresh_statusbar()
+
+    @Slot(object, object)
+    def _on_request_upload(self, page, part):
+        browser = self._ensure_browser()
+        browser.browser.upload_part(page, part)
+
+    # ------------------------------------------------------------ browser / dialogs
+    def _ensure_browser(self):
+        if self._browser_window is None:
+            self._browser_window = BrowserWindow(self.state, self._on_pages_found, self)
+            self.engine.set_page(self.state.selected_page)
+            self._browser_window.browser.upload_finished.connect(
+                self.engine.deliver_upload_result
+            )
+            self._browser_window.browser.upload_step.connect(
+                lambda step, detail: self.report_box.append(f"[{step}] {detail}")
+            )
+        return self._browser_window
+
+    def _open_browser(self):
+        win = self._ensure_browser()
+        win.show()
+        win.raise_()
+        win.browser.open_facebook()
+
+    def _on_pages_found(self, pages):
+        if not pages:
+            QMessageBox.information(
+                self, APP_NAME,
+                "No Pages found. Make sure you are logged into Facebook in "
+                "the built-in browser, then click 'List my Pages' again.",
+            )
+            return
+        dlg = PagePickerDialog(pages, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected:
+            p = dlg.selected
+            self.state.select_page(p["id"], p["name"], p["url"])
+            self.engine.set_page(self.state.selected_page)
+            self._refresh_page_pill()
+            self.report_box.append(f"Page selected: {p['name']} — all uploads go here.")
+
+    def _open_report(self):
+        dlg = ReportDialog(self.state.data.get("report", []), self)
+        dlg.exec()
+
+    def _open_settings(self):
+        dlg = SettingsDialog(self.state, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._refresh_statusbar()
+            self._on_slider()
