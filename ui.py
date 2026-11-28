@@ -15,8 +15,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QClipboard, QImage, QPixmap
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -56,6 +56,7 @@ from config import (
 )
 from parts import format_duration, part_count
 from player import ClipPlayerDialog
+from preview_player import PreviewPane, extract_video_id, format_time
 from state import StateStore
 from uploader import QT_AVAILABLE as BROWSER_OK
 from uploader import FacebookBrowser
@@ -365,6 +366,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ UI construction
     def closeEvent(self, event):  # noqa: N802
         log_event("main window closing")
+        # Stop the preview player first (hides its WebEngine view and
+        # stops its poller) before the window is torn down.
+        if hasattr(self, "preview"):
+            self.preview.stop()
         # Let any in-flight link-info/thumbnail fetch finish first so
         # its thread is never destroyed mid-flight at exit (same abort
         # as the Paste crash — see run_async).
@@ -480,28 +485,16 @@ class MainWindow(QMainWindow):
         link_row.addWidget(self.continue_btn)
         lay.addLayout(link_row)
 
-        # preview row: 9:16 thumb + frame selection
+        # preview row: 9:16 frame (thumbnail poster + Play overlay that
+        # plays the YouTube video inside the frame) + frame selection
         prev = QHBoxLayout()
         prev.setSpacing(16)
-        thumb_wrap = QWidget()
-        thumb_wrap.setFixedSize(100, 178)
-        self.thumb_label = QLabel(thumb_wrap)
-        self.thumb_label.setGeometry(0, 0, 100, 178)
-        self.thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.thumb_label.setText("9:16\npreview")
-        self.thumb_label.setStyleSheet(
-            "background: qlineargradient(160deg, #0E7490, #134E4A 60%, #0F766E);"
-            "border: 1px solid rgba(45,212,191,0.4); border-radius: 12px; color: #BFEDE4;"
-        )
-        badge = QLabel("9:16", thumb_wrap)
-        badge.setGeometry(8, 8, 34, 20)
-        badge.setStyleSheet(
-            "background: #2DD4BF; color: #03211D; border-radius: 6px;"
-            "font-size: 11px; font-weight: 800;"
-        )
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.raise_()
-        prev.addWidget(thumb_wrap)
+        self.preview = PreviewPane(card)
+        # Back-compat alias: tests and _on_thumb use window.thumb_label.
+        self.thumb_label = self.preview.thumb_label
+        self.preview.progress_changed.connect(self._on_preview_progress)
+        self.preview.error_occurred.connect(self._on_preview_error)
+        prev.addWidget(self.preview)
 
         frames = QVBoxLayout()
         frames.setSpacing(8)
@@ -526,6 +519,24 @@ class MainWindow(QMainWindow):
         frames.addStretch(1)
         prev.addLayout(frames, 1)
         lay.addLayout(prev)
+
+        # seek row for the preview player: real position / duration from
+        # the embedded player; drag to jump. Disabled until a video plays.
+        seek_row = QHBoxLayout()
+        seek_row.setSpacing(10)
+        self.preview_seek = QSlider(Qt.Orientation.Horizontal)
+        self.preview_seek.setRange(0, 0)
+        self.preview_seek.setEnabled(False)
+        self.preview_seek.valueChanged.connect(self._on_preview_seek)
+        seek_row.addWidget(self.preview_seek, 1)
+        self.preview_time = QLabel("— / —")
+        self.preview_time.setObjectName("sub")
+        seek_row.addWidget(self.preview_time)
+        lay.addLayout(seek_row)
+        self.preview_hint = QLabel("Press ▶ on the preview to watch the video in 9:16.")
+        self.preview_hint.setObjectName("sub")
+        self.preview_hint.setWordWrap(True)
+        lay.addWidget(self.preview_hint)
 
         self.vtitle = QLabel("Paste a YouTube link to begin")
         self.vtitle.setObjectName("vtitle")
@@ -683,6 +694,13 @@ class MainWindow(QMainWindow):
         self.vmeta.setText(
             f"{format_duration(info.get('duration', 0))} • 1080p • High quality"
         )
+        # Arm the preview player: the Play button now plays this video
+        # inside the 9:16 frame (embedded YouTube — no download needed).
+        vid = info.get("id") or info.get("video_id") or extract_video_id(
+            info.get("webpage_url") or self.link_edit.text().strip()
+        )
+        self.preview.set_video(vid, info.get("duration", 0))
+        self.preview_hint.setText("Press ▶ on the preview to watch the video in 9:16.")
         thumb = info.get("thumbnail", "")
         if thumb:
             run_async(lambda: self._fetch_thumb(thumb), self._on_thumb)
@@ -707,13 +725,7 @@ class MainWindow(QMainWindow):
         if error:
             log_event(f"thumbnail fetch FAILED: {error}")
             return
-        if img is not None and not img.isNull():
-            self.thumb_label.setPixmap(
-                QPixmap.fromImage(img).scaled(
-                    100, 178, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+        self.preview.set_thumbnail(img)
 
     def _on_slider(self):
         mins = self.slider.value()
@@ -729,6 +741,31 @@ class MainWindow(QMainWindow):
         self.state.crop_position = pos
         for b in self.frame_group.buttons():
             b.setText(b.text().replace(" ✓", "") + (" ✓" if b.isChecked() else ""))
+        # Reposition the playing preview video live (no reload).
+        self.preview.set_crop(pos)
+
+    # ------------------------------------------------------------ preview player
+    def _on_preview_progress(self, current: float, duration: float):
+        """Live seek position from the embedded player (real, polled)."""
+        self.preview_seek.blockSignals(True)
+        self.preview_seek.setRange(0, max(1, int(duration)))
+        self.preview_seek.setValue(int(current))
+        self.preview_seek.setEnabled(duration > 0)
+        self.preview_seek.blockSignals(False)
+        self.preview_time.setText(
+            f"{format_time(current)} / {format_time(duration)}"
+        )
+
+    def _on_preview_error(self, message: str):
+        log_event(f"preview error: {message}")
+        self.preview_hint.setText(message)
+        self.report_box.append(message)
+
+    def _on_preview_seek(self, value: int):
+        # Only jump when the user drags the slider — not on poll updates
+        # (those are applied with signals blocked, so this never fires).
+        if self.preview_seek.isSliderDown():
+            self.preview.seek(float(value))
 
     # ------------------------------------------------------------ start / engine
     def _on_start(self):
