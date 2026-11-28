@@ -27,7 +27,10 @@ class FakeRunner:
 
 
 def fake_downloader_factory(tmp_path):
-    def fake(url, out_dir):
+    def fake(url, out_dir, progress_cb=None):
+        if progress_cb is not None:
+            progress_cb({"status": "downloading", "downloaded_bytes": 500, "total_bytes": 1000})
+            progress_cb({"status": "finished"})
         src = tmp_path / "video.mp4"
         src.write_bytes(b"fake-source")
         return {
