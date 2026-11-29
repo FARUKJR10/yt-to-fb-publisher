@@ -15,12 +15,13 @@ ffprobe.exe shipped next to the EXE (see ffmpeg_exe()/ffprobe_exe()).
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
 APP_NAME = "YT to FB Publisher-Faruk"
 APP_SLUG = "yt-to-fb-publisher"
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -119,13 +120,21 @@ def _bundled_exe(name: str) -> Path | None:
 
 
 def ffmpeg_exe() -> str:
-    """ffmpeg binary to run: bundled ffmpeg.exe next to the EXE when
-    frozen (Windows build), else the PATH name (Linux: "ffmpeg")."""
+    """ffmpeg binary to run.
+
+    Windows: the bundled ffmpeg.exe next to the EXE (frozen build),
+    else the PATH name. Linux (v1.4.5): the SYSTEM ffmpeg first —
+    on Kali it is the maintained apt build, and the bare name
+    resolves via PATH at exec time. A ffmpeg binary bundled with the
+    app is the fallback, for machines without ffmpeg installed.
+    """
     if IS_WINDOWS:
         bundled = _bundled_exe("ffmpeg.exe")
         if bundled is not None:
             return str(bundled)
         return "ffmpeg.exe"
+    if shutil.which("ffmpeg") is not None:
+        return "ffmpeg"
     bundled = _bundled_exe("ffmpeg")
     if bundled is not None:
         return str(bundled)
@@ -139,6 +148,8 @@ def ffprobe_exe() -> str:
         if bundled is not None:
             return str(bundled)
         return "ffprobe.exe"
+    if shutil.which("ffprobe") is not None:
+        return "ffprobe"
     bundled = _bundled_exe("ffprobe")
     if bundled is not None:
         return str(bundled)

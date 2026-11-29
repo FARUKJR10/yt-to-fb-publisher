@@ -18,7 +18,7 @@ from __future__ import annotations
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from config import DOWNLOADS_DIR, PARTS_DIR, SCHEDULE_GAP_HOURS
@@ -637,6 +637,105 @@ if QT_AVAILABLE:
                     break
                 self._attempt_upload(job, part)
             return len(failed)
+
+        def schedule_all_ready(self, now: datetime | None = None) -> list[tuple[str, int, datetime]]:
+            """Schedule every ready part across all jobs, in ONE batch.
+
+            v1.4.5 — the owner's "Schedule All" button: as many parts as
+            are ready, ONE press schedules them ALL together (1 hour
+            apart) instead of per-part handling.
+
+            Eligible: parts in "cut" status with the cut file on disk,
+            and parts in "failed" status with the file on disk and
+            attempts left (same MAX_UPLOAD_ATTEMPTS bound as the v1.4.3
+            retry — a part that already used both attempts is NOT
+            re-scheduled). A part whose slot is still in the future is
+            ALREADY scheduled and is left alone — so pressing the
+            button twice never moves a slot or double-schedules
+            anything; each part has at most one active slot.
+
+            Slots: 1 hour apart, in job order then part order,
+            starting at the next whole hour — skipping any hour
+            already taken by a part that keeps its slot, so two parts
+            never share an hour. The schedule is persisted in state
+            (survives an app restart) and jobs that were
+            "done_with_errors" are re-queued so the engine picks the
+            parts up. Returns the scheduled list of
+            (job_id, part_no, slot) — empty when nothing needed
+            scheduling.
+            """
+            now = now or datetime.now()
+            # Hours already taken by parts that keep their slot:
+            # confirmed uploads, uploads in progress, and ready parts
+            # whose slot is still in the future (already scheduled).
+            occupied: set[datetime] = set()
+            for job in self.jobs:
+                for p in job.parts:
+                    if p.status not in ("scheduled", "uploading", "cut", "failed"):
+                        continue
+                    try:
+                        slot = datetime.fromisoformat(p.scheduled_at)
+                    except (ValueError, TypeError):
+                        continue
+                    if slot > now:
+                        occupied.add(
+                            slot.replace(minute=0, second=0, microsecond=0)
+                        )
+            scheduled: list[tuple[str, int, datetime]] = []
+            cursor = next_whole_hour(now)
+            requeued = False
+            for job in self.jobs:
+                eligible: list[Part] = []
+                for p in job.parts:
+                    if p.status == "cut":
+                        pass
+                    elif (
+                        p.status == "failed"
+                        and p.attempts < MAX_UPLOAD_ATTEMPTS
+                    ):
+                        pass
+                    else:
+                        continue
+                    if not p.file or not Path(p.file).exists():
+                        continue
+                    # A future slot means "already scheduled" — never
+                    # move it, never give the part a second slot.
+                    try:
+                        if datetime.fromisoformat(p.scheduled_at) > now:
+                            continue
+                    except (ValueError, TypeError):
+                        pass  # missing/broken slot: schedule it now
+                    eligible.append(p)
+                if not eligible:
+                    continue
+                job_slots: list[tuple[Part, datetime]] = []
+                for part in eligible:
+                    while cursor in occupied:
+                        cursor += timedelta(hours=1)
+                    slot = cursor
+                    occupied.add(slot)
+                    cursor += timedelta(hours=1)
+                    part.scheduled_at = slot.isoformat(timespec="seconds")
+                    if part.status == "failed":
+                        part.status = "cut"
+                        part.error = None
+                    job_slots.append((part, slot))
+                    scheduled.append((job.id, part.no, slot))
+                detail = ", ".join(
+                    f"Part {part.no} at {slot.strftime('%H:%M')}"
+                    for part, slot in job_slots
+                )
+                self._log(
+                    job, None, "scheduled",
+                    f"Scheduled {len(job_slots)} ready part(s) together: {detail}",
+                )
+                if job.status == "done_with_errors":
+                    job.status = "queued"
+                    requeued = True
+                self._save(job)
+            if requeued:
+                self._ensure_running()
+            return scheduled
 
         def restore_failed_jobs(self) -> list[str]:
             """Re-queue persisted jobs with failed parts (app-start retry).

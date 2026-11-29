@@ -1,0 +1,102 @@
+# Build the Linux binary for YT to FB Publisher-Faruk (one-folder).
+#
+# PyInstaller cannot cross-compile, so this runs on a GitHub Actions
+# Linux runner. Trigger: manually (workflow_dispatch) or by pushing a
+# version tag (v1.4.5, ...). Output: a zip of the dist folder,
+# uploaded as a build artifact. The owner unzips it on Kali and runs
+# the binary inside - no install step, no venv.
+#
+# Runner is ubuntu-22.04 on purpose, NOT ubuntu-latest: its older
+# glibc (2.35) lets the binary start on Kali/Debian bookworm and
+# newer; a 24.04 build (glibc 2.39) can refuse to start on older
+# Debian-based systems. The app uses the SYSTEM ffmpeg on Linux
+# (v1.4.5, config.ffmpeg_exe) - the workflow installs ffmpeg via apt
+# for the build and the smoke test; the owner needs it on Kali too
+# (install.sh installs it, or: sudo apt-get install -y ffmpeg).
+#
+# Pure ASCII - keep it that way (workflow YAML rule for this owner).
+
+name: Build Linux
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libnspr4 libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libxkbcommon0 libegl1 libgl1 libxcb1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Read version
+        id: version
+        run: |
+          echo "version=$(python -c "import config; print(config.VERSION)")" >> "$GITHUB_OUTPUT"
+
+      - name: Build Linux binary with PyInstaller
+        run: pyinstaller --clean --noconfirm yt-to-fb-publisher-linux.spec
+
+      - name: Smoke test the binary (offscreen)
+        run: |
+          export QT_QPA_PLATFORM=offscreen
+          export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu"
+          set +e
+          timeout 25 "./dist/YT to FB Publisher-Faruk/YT to FB Publisher-Faruk"
+          rc=$?
+          if [ "$rc" -ne 124 ]; then
+            echo "Linux binary exited early with code $rc - it should stay up"
+            exit 1
+          fi
+          echo "Linux binary stayed up 25 s offscreen - healthy"
+
+      - name: Write Linux README
+        run: |
+          cat > "dist/YT to FB Publisher-Faruk/README-LINUX.txt" <<'EOF'
+          YT to FB Publisher-Faruk - Linux (Kali/Debian) build, v${{ steps.version.outputs.version }}
+
+          1. Unzip this file anywhere, e.g. in your home folder.
+          2. Make sure ffmpeg is installed (the app uses the system ffmpeg):
+               sudo apt-get install -y ffmpeg
+             If the built-in browser crashes on first use, install its
+             system libraries:
+               sudo apt-get install -y libnss3 libnspr4 libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libxkbcommon0 libegl1 libgl1 libxcb1
+          3. Run the app from inside the unzipped folder:
+               ./YT to FB Publisher-Faruk
+          4. First run: click "Facebook Login", log in once, "List my Pages",
+             pick your Page - then paste a YouTube link and press
+             START AUTO UPLOAD. Your Facebook login is kept in
+             ~/.config/yt-to-fb-publisher/ (never deleted, even if you
+             re-install the app).
+          EOF
+
+      - name: Zip the dist folder
+        id: zip
+        run: |
+          zip="YT-to-FB-Publisher-Faruk-v${{ steps.version.outputs.version }}-linux.zip"
+          python -m zipfile -c "$zip" "dist/YT to FB Publisher-Faruk"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YT-to-FB-Publisher-Faruk-v${{ steps.version.outputs.version }}-linux
+          path: ${{ steps.zip.outputs.zip }}
