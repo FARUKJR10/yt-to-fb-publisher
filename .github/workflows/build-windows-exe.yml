@@ -1,0 +1,73 @@
+# Build the Windows EXE for YT to FB Publisher-Faruk (one-folder).
+#
+# PyInstaller cannot cross-compile from Linux, so this runs on a
+# GitHub Actions Windows runner. Trigger: manually (workflow_dispatch)
+# or by pushing a version tag (v1.3.0, v1.3.1, ...).
+# Output: a zip of the dist folder, uploaded as a build artifact.
+# The owner unzips it on Windows 10 and double-clicks the EXE inside;
+# ffmpeg.exe + ffprobe.exe are bundled inside the bundle's _internal
+# folder, no install needed.
+#
+# Pure ASCII - keep it that way (workflow YAML rule for this owner).
+
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Download ffmpeg (gyan.dev release essentials)
+        shell: powershell
+        run: |
+          $url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-dl -Force
+          $bin = Get-ChildItem -Path ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path ffmpeg | Out-Null
+          Copy-Item $bin.FullName -Destination ffmpeg/ffmpeg.exe
+          Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") -Destination ffmpeg/ffprobe.exe
+          .\ffmpeg\ffmpeg.exe -version | Select-Object -First 1
+
+      - name: Read version
+        id: version
+        shell: powershell
+        run: |
+          $v = python -c "import config; print(config.VERSION)"
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build EXE with PyInstaller
+        run: pyinstaller --clean --noconfirm yt-to-fb-publisher.spec
+
+      - name: Zip the dist folder
+        id: zip
+        shell: powershell
+        run: |
+          $zip = "YT-to-FB-Publisher-Faruk-v${{ steps.version.outputs.version }}-windows.zip"
+          Compress-Archive -Path "dist/YT to FB Publisher-Faruk" -DestinationPath $zip
+          "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YT-to-FB-Publisher-Faruk-v${{ steps.version.outputs.version }}-windows
+          path: ${{ steps.zip.outputs.zip }}
