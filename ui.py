@@ -43,7 +43,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from crashlog import crash_log_path, log_event
+from app_restart import spawn_restart_instance
+from crashlog import crash_log_path, log_event, rotate_crash_log
 from ffmpeg_cmd import grade_thumbnail, run_ffmpeg_with_progress
 from config import (
     APP_NAME,
@@ -68,7 +69,7 @@ from lut import (
 from parts import format_duration, part_count
 from player import ClipPlayerDialog
 from preview_player import PreviewPane, extract_video_id, format_time
-from state import StateStore
+from state import CRASH_STATUSES, StateStore
 from uploader import QT_AVAILABLE as BROWSER_OK
 from uploader import FacebookBrowser, page_from_url
 from worker import Job, JobEngine
@@ -106,6 +107,9 @@ QPushButton#bigstart { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
 QPushButton#schedall { background: rgba(45,212,191,0.12); border: 1px solid rgba(45,212,191,0.55);
   color: #5EEAD4; border-radius: 12px; padding: 12px; font-size: 14px; font-weight: 700; }
 QPushButton#schedall:hover { background: rgba(45,212,191,0.22); }
+QPushButton#refresh { background: rgba(45,212,191,0.12); border: 1px solid rgba(45,212,191,0.55);
+  color: #5EEAD4; border-radius: 12px; padding: 12px; font-size: 14px; font-weight: 700; }
+QPushButton#refresh:hover { background: rgba(45,212,191,0.22); }
 QPushButton#ghost { background: rgba(45,212,191,0.10); border: 1px solid rgba(45,212,191,0.45);
   color: #5EEAD4; border-radius: 18px; padding: 7px 16px; font-size: 13px; font-weight: 600; }
 QPushButton#framebtn { background: rgba(255,255,255,0.06); border: 2px solid rgba(255,255,255,0.15);
@@ -314,6 +318,19 @@ class ReportDialog(QDialog):
         self.setWindowTitle("Report")
         self.resize(820, 480)
         layout = QVBoxLayout(self)
+        # v1.4.6: after a Refresh reboot the report opens clean — say
+        # so plainly instead of leaving the owner to guess whether
+        # old errors are still lurking in the list.
+        crashes = [r for r in report if r.get("status") in CRASH_STATUSES]
+        if crashes:
+            n = len(crashes)
+            status_txt = (
+                f"{n} crash/error entr{'y' if n == 1 else 'ies'} — see below"
+            )
+        else:
+            status_txt = "All clear — no crashes ✓"
+        self.status_label = QLabel(status_txt)
+        layout.addWidget(self.status_label)
         table = QTableWidget(len(report), 6)
         table.setHorizontalHeaderLabels(["Time", "Job", "Part", "Status", "Detail", "URL / Error"])
         for i, row in enumerate(report):
@@ -746,6 +763,14 @@ class MainWindow(QMainWindow):
         sched_all.setObjectName("schedall")
         sched_all.clicked.connect(self._on_schedule_all)
         lay.addWidget(sched_all)
+        # ↻ REFRESH (v1.4.6): reboot the whole app when the work
+        # process hangs — the owner presses this instead of
+        # restarting by hand. Facebook stays logged in (the profile
+        # is never touched) and scheduled parts survive the reboot.
+        refresh = QPushButton("↻   REFRESH")
+        refresh.setObjectName("refresh")
+        refresh.clicked.connect(self._on_refresh)
+        lay.addWidget(refresh)
         self.report_box = QTextEdit()
         self.report_box.setObjectName("report")
         self.report_box.setReadOnly(True)
@@ -1089,6 +1114,16 @@ class MainWindow(QMainWindow):
         if not self._video_info or self._video_info.get("webpage_url", "") not in url:
             # Info not loaded yet — still start; the engine downloads anyway.
             pass
+        # v1.4.6 — duplicate-link guard: this link is already being
+        # worked on. Say so and show the running job instead of
+        # starting a second job for the same video.
+        existing = self.engine.find_active_job(url)
+        if existing is not None:
+            self._current_job = existing
+            self._rebuild_queue()
+            self.report_box.append("This link is already downloading.")
+            self._refresh_statusbar()
+            return
         lut_path = resolve_lut(self.state.lut, self.state.lut_custom_path)
         job = self.engine.add_job(
             url,
@@ -1143,6 +1178,56 @@ class MainWindow(QMainWindow):
             return
         self._rebuild_queue()
         self._refresh_statusbar()
+
+    def _on_refresh(self):
+        """↻ REFRESH (v1.4.6): reboot the whole app, keep Facebook logged in.
+
+        The owner presses this when the work process hangs (stuck at
+        "downloading..." etc.) instead of restarting by hand. Steps:
+        1. Stop ALL work (engine thread + in-flight link fetches).
+        2. Tear the browser window down so the WebEngine profile lock
+           is released — WITHOUT touching the profile folder itself:
+           the Facebook login lives there and the relaunched app
+           picks it up as-is, no re-login needed.
+        3. Clear stale crash/error entries from the report and persist
+           state, so scheduled and ready parts survive the reboot.
+        4. Rotate the crash log (archive app.log, start fresh) so the
+           Report view opens clean — "All clear — no crashes".
+        5. Spawn a detached new instance (it waits for this process
+           to exit, so no two instances fight over state/profile),
+           then quit this one cleanly. A deliberate Refresh shutdown
+           is a clean stop, never logged as a crash. If the relaunch
+           itself fails, stay open and say so instead of quitting
+           with no replacement running.
+        """
+        log_event("refresh clicked — rebooting app (clean stop, login kept)")
+        self.report_box.append(
+            "Refreshing — restarting the app, Facebook stays logged in…"
+        )
+        self.engine.stop()
+        wait_for_async_runners(timeout_s=5.0)
+        if hasattr(self, "preview"):
+            self.preview.stop()
+        if self._browser_window is not None:
+            bw = self._browser_window
+            self._browser_window = None
+            bw.close()
+            bw.deleteLater()
+        self.state.clear_crash_entries()
+        self.state.save()
+        rotate_crash_log()
+        log_event("refresh: state saved, crash report cleared — relaunching")
+        try:
+            spawn_restart_instance()
+        except Exception as exc:  # noqa: BLE001 - must not strand the user
+            log_event(f"refresh FAILED to relaunch: {exc}")
+            QMessageBox.warning(
+                self, APP_NAME,
+                f"Could not restart the app: {exc}\n"
+                "Please close and reopen it manually.",
+            )
+            return
+        QApplication.quit()
 
     @staticmethod
     def _part_progress_display(part) -> tuple[int, str]:

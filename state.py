@@ -29,8 +29,15 @@ from config import (
 )
 
 
-def _default_state() -> dict:
-    return {
+# Report entries that count as a crash/error for the Report view's
+# "All clear — no crashes" line (v1.4.6): a failed part/job, or a job
+# that finished with failed parts. A Refresh reboot clears exactly
+# these entries so the report opens clean; everything else (queued,
+# downloaded, cut, scheduled, done) is history and stays.
+CRASH_STATUSES = ("failed", "done_with_errors")
+
+
+def _default_state() -> dict:    return {
         "version": 1,
         "gemini_api_key": "",
         "part_length_min": DEFAULT_PART_LENGTH_MIN,
@@ -207,3 +214,29 @@ class StateStore:
         # Keep the log bounded so the file never grows without limit.
         self.data["report"] = self.data["report"][-2000:]
         self.save()
+
+    def crash_entries(self) -> list[dict]:
+        """Report entries that count as a crash/error (see CRASH_STATUSES)."""
+        return [
+            row for row in self.data.get("report", [])
+            if row.get("status") in CRASH_STATUSES
+        ]
+
+    def clear_crash_entries(self) -> int:
+        """Drop the crash/error entries from the report (v1.4.6 Refresh).
+
+        The archived app.log keeps the full history on disk; the
+        in-app report starts clean so the Report view can say
+        "All clear — no crashes". Job/part state is NOT touched —
+        failed parts keep their files and their retry slots.
+        Returns how many entries were removed.
+        """
+        before = len(self.data.get("report", []))
+        self.data["report"] = [
+            row for row in self.data.get("report", [])
+            if row.get("status") not in CRASH_STATUSES
+        ]
+        removed = before - len(self.data["report"])
+        if removed:
+            self.save()
+        return removed

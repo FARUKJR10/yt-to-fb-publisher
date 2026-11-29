@@ -24,7 +24,7 @@ from pathlib import Path
 from config import DOWNLOADS_DIR, PARTS_DIR, SCHEDULE_GAP_HOURS
 from cleanup import delete_files, plan_cleanup
 from crashlog import log_event
-from downloader import download_video
+from downloader import download_video, normalize_video_url
 from ffmpeg_cmd import (
     build_cut_command,
     build_thumbnail_command,
@@ -260,6 +260,29 @@ if QT_AVAILABLE:
         def set_page(self, page: dict | None) -> None:
             self._selected_page = page
 
+        # A job still being worked on: queued, downloading, cutting or
+        # uploading. Done/failed jobs are NOT active — the owner may
+        # re-paste a failed link to retry it, or a finished one to
+        # run it again.
+        ACTIVE_JOB_STATUSES = ("queued", "downloading", "cutting", "uploading")
+
+        def find_active_job(self, url: str) -> Job | None:
+            """The in-progress job for ``url``, if any.
+
+            Compared by video id when the URL parses (``?v=abc123`` and
+            ``?v=abc123&t=10s`` are the same video), else by the exact
+            URL string. Only in-memory jobs are checked: after an app
+            restart the memory is empty, so re-pasting a link whose
+            download died with the old process is never blocked.
+            """
+            key = normalize_video_url(url)
+            for job in self.jobs:
+                if job.status in self.ACTIVE_JOB_STATUSES and (
+                    normalize_video_url(job.url) == key
+                ):
+                    return job
+            return None
+
         def add_job(
             self,
             url: str,
@@ -268,6 +291,21 @@ if QT_AVAILABLE:
             speed: float = 1.0,
             lut_path: str = "",
         ) -> Job:
+            # v1.4.6 — duplicate-link guard: the owner pasted the same
+            # link 2–3 times while the first download was stuck, and
+            # got 2–3 jobs all stuck at "downloading...". One job per
+            # URL: return the job that is already running and say so
+            # in the report instead of creating another one.
+            existing = self.find_active_job(url)
+            if existing is not None:
+                log_event(
+                    f"duplicate link ignored — job {existing.id[:8]} "
+                    f"already {existing.status}: {url.strip()}"
+                )
+                self._log(
+                    existing, None, "duplicate", "This link is already downloading."
+                )
+                return existing
             job = Job(
                 id=uuid.uuid4().hex[:12],
                 url=url.strip(),
