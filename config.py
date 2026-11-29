@@ -21,7 +21,7 @@ from pathlib import Path
 
 APP_NAME = "YT to FB Publisher-Faruk"
 APP_SLUG = "yt-to-fb-publisher"
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -190,6 +190,18 @@ YTDLP_FORMAT = (
     "bestvideo[height<=1080]+bestaudio/"
     "best[height<=1080][ext=mp4]/best"
 )
+
+# YouTube download (v1.4.6): yt-dlp's socket timeout defaults to None
+# — NO timeout at all — so a stalled connection to YouTube blocks
+# forever inside urllib with no progress and no error: the owner saw
+# "downloading..." hang forever on both Windows and Kali for the same
+# video. Bound every read, retry a bounded number of times, and fail
+# the job when no progress arrives for a long stretch instead of
+# hanging forever (the partial file is kept, yt-dlp resumes it).
+DOWNLOAD_SOCKET_TIMEOUT_S = 30
+DOWNLOAD_RETRIES = 10
+DOWNLOAD_NO_PROGRESS_TIMEOUT_S = 600  # 10 minutes without progress -> fail
+DOWNLOAD_PROGRESS_LOG_EVERY_PCT = 5  # log one line per 5% (throttled)
 
 FACEBOOK_HOME_URL = "https://www.facebook.com/"
 FACEBOOK_PAGES_BOOKMARK_URL = "https://www.facebook.com/bookmarks/pages/"

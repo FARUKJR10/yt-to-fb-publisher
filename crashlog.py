@@ -39,6 +39,40 @@ def crash_log_path(log_dir: str | Path | None = None) -> Path:
     return base / LOG_NAME
 
 
+def rotate_crash_log(log_dir: str | Path | None = None) -> Path | None:
+    """Archive the current app.log and start a fresh one (v1.4.6 Refresh).
+
+    The old log moves to ``app.log.1`` (the same archive name the
+    >2 MB rotation at startup uses) and the next ``log_event`` call
+    creates a brand-new ``app.log`` — so the Report view opens clean
+    after a Refresh reboot. Returns the archive path, or None when
+    there was no log file to rotate. The faulthandler file handle is
+    left alone: it points at the moved file, and the relaunched
+    process opens a fresh one at startup.
+    """
+    global _log_path
+    # An explicit log_dir wins over the module-global path: the
+    # caller names the log to rotate (tests rotate a tmp log while
+    # the app's own _log_path points elsewhere).
+    if log_dir is not None:
+        path = crash_log_path(log_dir)
+    elif _log_path is not None:
+        path = _log_path
+    else:
+        path = crash_log_path()
+    if not path.exists():
+        return None
+    archive = path.with_suffix(".log.1")
+    try:
+        path.replace(archive)
+    except OSError:
+        return None
+    # Point future log_event calls at the (now missing) app.log path
+    # so it is recreated fresh on the next write.
+    _log_path = path
+    return archive
+
+
 def log_event(msg: str, log_dir: str | Path | None = None) -> None:
     """Append one timestamped lifecycle line to the log file."""
     path = _log_path if _log_path is not None else crash_log_path(log_dir)
