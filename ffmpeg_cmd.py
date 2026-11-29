@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 from config import (
@@ -287,6 +288,26 @@ def run_ffmpeg_with_progress(cmd, total_s: float, progress_cb, timeout=None):
         argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         **popen_kwargs,
     )
+    # Drain stderr in a background thread while the main thread reads
+    # stdout: stderr is a PIPE that nobody reads during the stdout
+    # loop, so if ffmpeg floods it (per-frame warnings on a long
+    # video) the OS pipe buffer fills, ffmpeg blocks writing stderr,
+    # encoding stalls and readline() on stdout blocks forever — the
+    # owner saw Part 1 stuck at "Cutting 0%" for 10 minutes (v1.4.2).
+    # The drainer keeps the pipe empty so encoding can proceed; its
+    # text is the returned stderr, in full — truncation stays the
+    # caller's job (the engine keeps the last 500 chars in part.error).
+    stderr_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        try:
+            for chunk in proc.stderr:
+                stderr_chunks.append(chunk)
+        except Exception:
+            pass
+
+    drainer = threading.Thread(target=_drain_stderr, daemon=True)
+    drainer.start()
     last_pct = -1
     try:
         # readline() (not `for line in proc.stdout`) so progress lines
@@ -303,10 +324,18 @@ def run_ffmpeg_with_progress(cmd, total_s: float, progress_cb, timeout=None):
                     last_pct = pct
                     progress_cb(pct)
     finally:
-        _, stderr = proc.communicate(timeout=timeout)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+        drainer.join(timeout=5)
     if proc.returncode == 0 and last_pct < 100:
         progress_cb(100)
-    return SimpleNamespace(returncode=proc.returncode, stderr=stderr or "")
+    return SimpleNamespace(
+        returncode=proc.returncode, stderr="".join(stderr_chunks)
+    )
 
 
 def probe_duration(path: str | Path) -> float:
