@@ -103,6 +103,9 @@ QPushButton#primary:hover { background: #2DD4BF; }
 QPushButton#bigstart { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
   stop:0 #2DD4BF, stop:1 #0D9488); color: #03211D; border: none; border-radius: 12px;
   padding: 15px; font-size: 16px; font-weight: 800; }
+QPushButton#schedall { background: rgba(45,212,191,0.12); border: 1px solid rgba(45,212,191,0.55);
+  color: #5EEAD4; border-radius: 12px; padding: 12px; font-size: 14px; font-weight: 700; }
+QPushButton#schedall:hover { background: rgba(45,212,191,0.22); }
 QPushButton#ghost { background: rgba(45,212,191,0.10); border: 1px solid rgba(45,212,191,0.45);
   color: #5EEAD4; border-radius: 18px; padding: 7px 16px; font-size: 13px; font-weight: 600; }
 QPushButton#framebtn { background: rgba(255,255,255,0.06); border: 2px solid rgba(255,255,255,0.15);
@@ -739,6 +742,10 @@ class MainWindow(QMainWindow):
         start.setObjectName("bigstart")
         start.clicked.connect(self._on_start)
         lay.addWidget(start)
+        sched_all = QPushButton("▦   SCHEDULE ALL READY PARTS")
+        sched_all.setObjectName("schedall")
+        sched_all.clicked.connect(self._on_schedule_all)
+        lay.addWidget(sched_all)
         self.report_box = QTextEdit()
         self.report_box.setObjectName("report")
         self.report_box.setReadOnly(True)
@@ -1093,6 +1100,48 @@ class MainWindow(QMainWindow):
         self._current_job = job
         self._rebuild_queue()
         self.report_box.append(f"Job {job.id[:8]} started — downloading…")
+        self._refresh_statusbar()
+
+    def _on_schedule_all(self):
+        """ONE button: schedule every ready (cut) part together, 1h apart.
+
+        v1.4.5 — the owner asked for this after the v1.4.2/1.4.3
+        failures: as many parts as are ready, schedule them ALL at
+        once instead of per-part handling. Failed parts with their
+        file still on disk get retry slots too (same attempt bound as
+        the v1.4.3 retry). Parts that already have a future slot are
+        left alone — pressing twice never moves a slot.
+        """
+        if not self.state.selected_page:
+            QMessageBox.information(
+                self, APP_NAME,
+                "Pick your Facebook Page first — the Facebook window will open.\n"
+                "Log in once, click 'List my Pages', and select one Page.",
+            )
+            self._open_browser()
+            return
+        log_event("schedule-all clicked")
+        self.engine.set_page(self.state.selected_page)
+        # A job restored earlier without a Page (restore skips those)
+        # may still be sitting in state — pick it up before scheduling.
+        self.engine.restore_failed_jobs()
+        scheduled = self.engine.schedule_all_ready()
+        if not scheduled:
+            ready = any(
+                p.status in ("cut", "failed")
+                for job in self.engine.jobs
+                for p in job.parts
+            )
+            if ready:
+                self.report_box.append(
+                    "Ready parts already have their slots — nothing to reschedule."
+                )
+            else:
+                self.report_box.append(
+                    "No ready parts to schedule — cut some parts first."
+                )
+            return
+        self._rebuild_queue()
         self._refresh_statusbar()
 
     @staticmethod
