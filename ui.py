@@ -59,7 +59,7 @@ from player import ClipPlayerDialog
 from preview_player import PreviewPane, extract_video_id, format_time
 from state import StateStore
 from uploader import QT_AVAILABLE as BROWSER_OK
-from uploader import FacebookBrowser
+from uploader import FacebookBrowser, page_from_url
 from worker import Job, JobEngine
 
 # ------------------------------------------------------------------ styling
@@ -189,12 +189,22 @@ def wait_for_async_runners(timeout_s: float = 5.0) -> None:
 
 
 class PagePickerDialog(QDialog):
-    """Pick the ONE Facebook Page uploads go to."""
+    """Pick the ONE Facebook Page uploads go to.
+
+    v1.2 bug (fixed here): _accept() silently returned when no row
+    was selected, and no row is selected by default — so clicking
+    "Select this Page" without first clicking a row did nothing and
+    the dialog just stayed open. Now the first row is auto-selected
+    on open, _accept() falls back to the first row, and a single
+    click on a row immediately marks it selected. A manual fallback
+    lets the owner paste a Page link directly when Facebook's DOM
+    blocks the automatic list.
+    """
 
     def __init__(self, pages: list[dict], parent=None):
         super().__init__(parent)
         self.setWindowTitle("Select Facebook Page")
-        self.setMinimumSize(420, 320)
+        self.setMinimumSize(420, 380)
         self.pages = pages
         self.selected: dict | None = None
         layout = QVBoxLayout(self)
@@ -202,19 +212,84 @@ class PagePickerDialog(QDialog):
         self.list = QListWidget()
         for p in pages:
             self.list.addItem(QListWidgetItem(f"{p['name']}  ({p['id']})"))
-        self.list.itemDoubleClicked.connect(self._accept)
+        self.list.itemDoubleClicked.connect(self._accept_item)
+        self.list.currentRowChanged.connect(self._on_row_changed)
         layout.addWidget(self.list)
-        btn = QPushButton("Select this Page")
-        btn.setObjectName("primary")
-        btn.clicked.connect(self._accept)
-        layout.addWidget(btn)
+        self.status_label = QLabel("")
+        layout.addWidget(self.status_label)
+        if pages:
+            # Auto-select the first row (also covers a single-page
+            # list) so "Select this Page" always has a selection.
+            self.list.setCurrentRow(0)
+            layout.addWidget(QLabel("Or paste a Page link directly:"))
+        else:
+            layout.addWidget(
+                QLabel("No Pages were found automatically — paste your Page link below:")
+            )
+        manual_row = QHBoxLayout()
+        self.manual_edit = QLineEdit()
+        self.manual_edit.setPlaceholderText("https://www.facebook.com/YourPage")
+        self.manual_edit.returnPressed.connect(self._use_manual_link)
+        manual_row.addWidget(self.manual_edit, 1)
+        self.manual_btn = QPushButton("Use this Page link")
+        self.manual_btn.setObjectName("primary")
+        self.manual_btn.clicked.connect(self._use_manual_link)
+        manual_row.addWidget(self.manual_btn)
+        layout.addLayout(manual_row)
+        self.manual_error = QLabel("")
+        self.manual_error.setStyleSheet("color: #F87171; font-size: 12px;")
+        layout.addWidget(self.manual_error)
+        self.select_btn = QPushButton("Select this Page")
+        self.select_btn.setObjectName("primary")
+        self.select_btn.clicked.connect(self._accept)
+        layout.addWidget(self.select_btn)
+
+    def _on_row_changed(self, row: int):
+        """Single click on a row marks it selected at once."""
+        if 0 <= row < len(self.pages):
+            self.status_label.setText(f"Selected: {self.pages[row]['name']}")
+        else:
+            self.status_label.setText("")
+
+    def _accept_item(self, item):
+        """Double-click: select exactly the row that was double-clicked."""
+        row = self.list.row(item)
+        if 0 <= row < len(self.pages):
+            self.selected = self.pages[row]
+            self.accept()
+            return
+        self._accept()
 
     def _accept(self):
         row = self.list.currentRow()
-        if row < 0:
+        if row >= 0:
+            self.selected = self.pages[row]
+            self.accept()
             return
-        self.selected = self.pages[row]
+        # No row was ever clicked — fall back to the first listed
+        # Page instead of silently doing nothing (the v1.2 bug).
+        if self.pages:
+            self.selected = self.pages[0]
+            self.accept()
+            return
+        # No list at all: try the pasted link.
+        if self._use_manual_link():
+            return
+        self.manual_error.setText("Pick a Page from the list or paste its link below.")
+
+    def _use_manual_link(self) -> bool:
+        """Validate the pasted Page link; on success select + accept."""
+        url = self.manual_edit.text().strip()
+        page = page_from_url(url) if url else None
+        if page is None:
+            self.manual_error.setText(
+                "That does not look like a Facebook Page link — "
+                "paste a facebook.com Page or profile.php?id= link."
+            )
+            return False
+        self.selected = page
         self.accept()
+        return True
 
 
 class ReportDialog(QDialog):
@@ -965,13 +1040,17 @@ class MainWindow(QMainWindow):
         win.browser.open_facebook()
 
     def _on_pages_found(self, pages):
-        if not pages:
-            QMessageBox.information(
-                self, APP_NAME,
-                "No Pages found. Make sure you are logged into Facebook in "
-                "the built-in browser, then click 'List my Pages' again.",
+        # Always open the picker — even with an empty list the owner
+        # can paste the Page link manually (v1.3). The old code showed
+        # a "No Pages found" box and never opened the picker at all.
+        if pages:
+            self.report_box.append(f"Found {len(pages)} Page(s) — pick one.")
+            log_event(f"pages found: {len(pages)}")
+        else:
+            self.report_box.append(
+                "No Pages found automatically — paste your Page link in the picker."
             )
-            return
+            log_event("pages found: 0")
         dlg = PagePickerDialog(pages, self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected:
             p = dlg.selected

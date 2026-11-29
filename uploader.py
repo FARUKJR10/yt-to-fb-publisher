@@ -37,13 +37,55 @@ import time
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from config import FACEBOOK_HOME_URL, FACEBOOK_PAGES_BOOKMARK_URL
 
 # ------------------------------------------------------------------ pure helpers
 
 _PAGE_URL_RE = re.compile(r"^/(?:pages/[^/]+/)?([A-Za-z0-9_.\-]+)/?$")
+
+# Slugs that look like Page URLs but are Facebook chrome, never Pages.
+_PAGE_SLUG_BLOCKLIST = ("home", "pages", "bookmarks", "settings", "login")
+
+
+def page_from_url(href: str, name: str | None = None) -> dict | None:
+    """Parse one Facebook Page URL into ``{id, name, url}``, or None.
+
+    Accepted forms (full URL or relative path; query strings are
+    ignored except for profile.php):
+    * ``/<slug>/`` — e.g. /FarukDreamShot/
+    * ``/pages/<name>/<numeric-id>/``
+    * ``/profile.php?id=<numeric-id>`` — modern Facebook serves Pages
+      this way; the numeric id is the Page id and the link text (or
+      the id itself, when no name is given) is the name.
+    """
+    href = (href or "").strip()
+    if not href:
+        return None
+    parsed = urlparse(href)
+    if parsed.netloc and "facebook.com" not in parsed.netloc:
+        return None
+    path = parsed.path or ""
+    if path.rstrip("/").endswith("profile.php"):
+        ids = parse_qs(parsed.query or "").get("id") or []
+        if ids and ids[0].isdigit():
+            pid = ids[0]
+            label = (name or "").strip()
+            return {
+                "id": pid,
+                "name": label or pid,
+                "url": f"https://www.facebook.com/profile.php?id={pid}/",
+            }
+        return None
+    m = _PAGE_URL_RE.match(path)
+    if not m:
+        return None
+    slug = m.group(1)
+    if slug.lower() in _PAGE_SLUG_BLOCKLIST:
+        return None
+    label = (name or "").strip()
+    return {"id": slug, "name": label or slug, "url": f"https://www.facebook.com/{slug}/"}
 
 
 def composer_url(page_id_or_slug: str) -> str:
@@ -54,9 +96,9 @@ def composer_url(page_id_or_slug: str) -> str:
 def extract_page_links(links: list[dict]) -> list[dict]:
     """Deduplicate raw ``{href, text}`` anchors into Pages.
 
-    A Page link is an anchor whose href is ``/<slug>/`` or
-    ``/pages/<name>/<id>/`` with a non-empty label. Returns
-    ``[{id, name, url}]`` sorted by name.
+    A Page link is an anchor whose href is ``/<slug>/``,
+    ``/pages/<name>/<id>/`` or ``/profile.php?id=<id>/`` with a
+    non-empty label. Returns ``[{id, name, url}]`` sorted by name.
     """
     seen: dict[str, dict] = {}
     for link in links:
@@ -64,23 +106,12 @@ def extract_page_links(links: list[dict]) -> list[dict]:
         name = (link.get("text") or "").strip()
         if not href or not name:
             continue
-        parsed = urlparse(href)
-        if parsed.netloc and "facebook.com" not in parsed.netloc:
+        page = page_from_url(href, name)
+        if page is None:
             continue
-        path = parsed.path or href
-        m = _PAGE_URL_RE.match(path)
-        if not m:
-            continue
-        slug = m.group(1)
-        if slug.lower() in ("home", "pages", "bookmarks", "settings", "login"):
-            continue
-        key = slug.lower()
+        key = page["id"].lower()
         if key not in seen:
-            seen[key] = {
-                "id": slug,
-                "name": name,
-                "url": f"https://www.facebook.com/{slug}/",
-            }
+            seen[key] = page
     return sorted(seen.values(), key=lambda p: p["name"].lower())
 
 
@@ -277,6 +308,12 @@ if QT_AVAILABLE:
         upload_step = Signal(str, str)
         upload_finished = Signal(bool, object)
 
+        # Pages scrape polling: Facebook renders the list with React,
+        # often later than the first loadFinished. Poll every 1.5 s
+        # for up to ~10 s. Class attributes so tests can shrink them.
+        scrape_interval_ms = 1500
+        scrape_max_attempts = 7
+
         def __init__(self, profile_dir: str | Path, parent=None):
             super().__init__(parent)
             self.profile_dir = Path(profile_dir)
@@ -298,6 +335,8 @@ if QT_AVAILABLE:
             layout.addWidget(self.view)
             self._upload: dict | None = None
             self._shutdown = False
+            self._scrape_gen = 0
+            self._scrape_attempt = 0
 
         def shutdown(self) -> None:
             """Tear WebEngine down in the order Chromium requires.
@@ -351,24 +390,55 @@ if QT_AVAILABLE:
             self._run_js("document.documentElement.outerHTML", done)
 
         def list_pages(self) -> None:
-            """Load the Pages bookmark page, then scrape its anchors."""
+            """Load the Pages bookmark page, then poll its anchors.
+
+            Facebook renders the list with React, often later than the
+            first loadFinished — so instead of one scrape 1.5 s after
+            load, poll every 1.5 s for up to ~10 s until at least one
+            Page appears, then emit once. The generation counter
+            cancels an older poll chain if list_pages() runs again.
+            """
             def on_loaded(_ok):
                 try:
                     self.view.loadFinished.disconnect(on_loaded)
                 except Exception:
                     pass
-                QTimer.singleShot(1500, self._scrape_pages)
+                self._scrape_gen += 1
+                self._scrape_attempt = 0
+                self._scrape_pages_poll(self._scrape_gen)
 
             self.view.loadFinished.connect(on_loaded)
             self.open_pages_bookmark()
 
-        def _scrape_pages(self) -> None:
+        def _scrape_pages_poll(self, gen: int) -> None:
+            """One scrape attempt; repeat until Pages appear or time out."""
+            if self._shutdown or gen != self._scrape_gen:
+                return
+
             def done(result):
+                if self._shutdown or gen != self._scrape_gen:
+                    return
                 try:
                     links = json.loads(result or "[]")
                 except Exception:
                     links = []
-                self.pages_found.emit(extract_page_links(links))
+                pages = extract_page_links(links)
+                if pages:
+                    self.upload_step.emit("list_pages", f"Found {len(pages)} Page(s)")
+                    self.pages_found.emit(pages)
+                    return
+                self._scrape_attempt += 1
+                if self._scrape_attempt >= self.scrape_max_attempts:
+                    self.upload_step.emit(
+                        "list_pages",
+                        "No Pages found after ~10 s — paste the Page link manually",
+                    )
+                    self.pages_found.emit([])
+                    return
+                QTimer.singleShot(
+                    self.scrape_interval_ms,
+                    lambda: self._scrape_pages_poll(gen),
+                )
 
             self._run_js(_PAGES_LIST_JS, done)
 
