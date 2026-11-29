@@ -452,6 +452,17 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._refresh_page_pill()
         self._refresh_statusbar()
+        # v1.4.3: re-queue jobs whose parts failed to upload (e.g. the
+        # "Composer button not found" failures) — retries start at the
+        # next whole hour, 1 hour apart; scheduled parts are never
+        # re-uploaded. Runs before any new job the owner adds.
+        self.engine.set_page(self.state.selected_page)
+        restored = self.engine.restore_failed_jobs()
+        if restored:
+            self.report_box.append(
+                f"Restored {len(restored)} job(s) with failed parts — "
+                "retrying at the next whole hour."
+            )
         log_event("main window shown")
 
     # ------------------------------------------------------------ UI construction

@@ -22,11 +22,17 @@ deleted after a confirmed success.
 
 Honest limits: Facebook's composer DOM changes without notice, so the
 upload flow tries several selectors per step and logs every step to the
-report tab. If a step fails after retries, the part is marked failed,
-its file is KEPT for retry, and the app offers "Open composer in
-browser" so the owner can finish that one part by hand. Only a real
-run on his laptop, logged into his own account, can prove the flow
-end-to-end — this code cannot be fully verified from this VM.
+report tab. The composer hunt (v1.4.3) is two-phase: first the direct
+media button on the Page videos tab (language-independent selectors
+first, English fallbacks last); if that finds nothing, the Page home
+is loaded, the post composer is opened, and the media button is
+looked for inside the opened composer. A failure logs the page URL it
+was on, so the next failure is diagnosable from app.log. If a step
+fails after retries, the part is marked failed, its file is KEPT for
+retry, and the engine retries failed parts once — at 1-hour-apart
+slots after the last part, and again on the next app start. Only a
+real run on his laptop, logged into his own account, can prove the
+flow end-to-end — this code cannot be fully verified from this VM.
 """
 
 from __future__ import annotations
@@ -91,6 +97,40 @@ def page_from_url(href: str, name: str | None = None) -> dict | None:
 def composer_url(page_id_or_slug: str) -> str:
     """Desktop video-composer entry point for a Page."""
     return f"https://www.facebook.com/{page_id_or_slug}/videos/"
+
+
+def page_home_url(page: dict) -> str:
+    """The Page's home URL — the fallback page for the composer hunt.
+
+    Prefers the stored Page URL (it already points at the Page, in
+    slug or profile.php form); otherwise builds it from the Page id.
+    """
+    url = ((page or {}).get("url") or "").strip()
+    if url.startswith("https://www.facebook.com/"):
+        return url
+    page_id = (page or {}).get("id") or ""
+    if page_id:
+        return f"https://www.facebook.com/{page_id}/"
+    return FACEBOOK_HOME_URL
+
+
+def composer_attempt_plan(page: dict) -> list[str]:
+    """URLs the composer hunt tries, in order: videos tab, then Page home."""
+    return [composer_url(page["id"]), page_home_url(page)]
+
+
+def composer_failure_detail(url: str) -> str:
+    """Diagnostic failure message: names the page it died on.
+
+    The page URL is what makes the next failure diagnosable from
+    app.log — a login redirect, a checkpoint, or a Business Suite
+    page all show up here instead of a bare "not found".
+    """
+    where = (url or "").strip() or "unknown page"
+    return (
+        "Composer button not found — tried the Page videos tab and "
+        f"the Page home (last page: {where})"
+    )
 
 
 def extract_page_links(links: list[dict]) -> list[dict]:
@@ -175,6 +215,82 @@ _COMPOSER_BUTTON_SELECTORS = [
     "[aria-label='Add video']",
     "[aria-label='Create a video']",
 ]
+
+# Composer hunt (v1.4.3) — two phases, each with its strategies in
+# order. Language-independent selectors FIRST (data-testid / role /
+# structural), English-text fallbacks LAST: the owner's Facebook UI
+# may not be English, and English aria-labels never match a
+# Bengali/Hindi UI. The JS for each phase clicks the first match and
+# returns the strategy name ("" when nothing matched), so the log
+# shows WHICH strategy worked — or that none did.
+MEDIA_BUTTON_STRATEGIES = (
+    "testid-composer",  # [data-testid*="composer"] — language-independent
+    "aria-label-media",  # the _COMPOSER_BUTTON_SELECTORS above
+    "text-media",  # visible text: Photo/video, Add video, ...
+)
+COMPOSER_OPEN_STRATEGIES = (
+    "testid-create-post",  # [data-testid*="create-post"]
+    "text-create-post",  # visible text: Create a post, What's on your mind?
+    "contenteditable-textbox",  # the composer textbox itself
+)
+
+_FIND_MEDIA_BUTTON_JS = """
+(() => {
+  const clickFirst = (name, sel) => {
+    try {
+      const el = document.querySelector(sel);
+      if (el) { el.click(); return name; }
+    } catch (e) {}
+    return '';
+  };
+  const clickByText = (name, re) => {
+    try {
+      const els = document.querySelectorAll('[role="button"], a, button');
+      for (const el of els) {
+        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim();
+        if (label && re.test(label)) { el.click(); return name; }
+      }
+    } catch (e) {}
+    return '';
+  };
+  let m = clickFirst('testid-composer', '[data-testid*="composer" i]');
+  if (m) return m;
+  m = clickFirst('aria-label-media', %s);
+  if (m) return m;
+  m = clickByText('text-media', /photo\\/video|add photos?\\/videos?|add video|create a video/i);
+  if (m) return m;
+  return '';
+})()
+""" % json.dumps(", ".join(_COMPOSER_BUTTON_SELECTORS))
+
+_FIND_COMPOSER_OPEN_JS = """
+(() => {
+  const clickFirst = (name, sel) => {
+    try {
+      const el = document.querySelector(sel);
+      if (el) { el.click(); return name; }
+    } catch (e) {}
+    return '';
+  };
+  const clickByText = (name, re) => {
+    try {
+      const els = document.querySelectorAll('[role="button"], a, button');
+      for (const el of els) {
+        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim();
+        if (label && re.test(label)) { el.click(); return name; }
+      }
+    } catch (e) {}
+    return '';
+  };
+  let m = clickFirst('testid-create-post', '[data-testid*="create-post" i]');
+  if (m) return m;
+  m = clickByText('text-create-post', /create a post|what'?s on your mind/i);
+  if (m) return m;
+  m = clickFirst('contenteditable-textbox', 'div[contenteditable="true"][role="textbox"]');
+  if (m) return m;
+  return '';
+})()
+"""
 _PUBLISH_BUTTON_SELECTORS = [
     "[aria-label='Publish']",
     "[aria-label='Schedule']",
@@ -478,18 +594,73 @@ if QT_AVAILABLE:
 
             ``part``: {no, file, thumb, title, description, hashtags,
             scheduled_at (datetime)}. Result via ``upload_finished``.
+
+            Composer hunt (v1.4.3), two phases: first the direct media
+            button on the Page videos tab; if nothing matches there in
+            ~30 s, the Page home is loaded, the post composer is
+            opened, and the media button is looked for inside the
+            opened composer. Each phase polls (no busy loop) and logs
+            which strategy matched — or, on failure, the page URL it
+            died on. Only the composer-open / media controls are ever
+            clicked; nothing else on the page is touched.
             """
             self._upload = {"page": page, "part": part}
+            self._composer_page_tried = 0  # 0 = videos tab, 1 = Page home
             self.page.pending_file = part["file"]
             self.upload_step.emit("open_composer", f"Opening composer for Part {part['no']}")
             self.view.load(QUrl(composer_url(page["id"])))
+            self._poll_composer_media()
+
+        def _poll_composer_media(self) -> None:
+            """Poll for a control that opens the file chooser directly."""
             self._poll_js(
-                _CLICK_FIRST_JS % json.dumps(_COMPOSER_BUTTON_SELECTORS),
+                _FIND_MEDIA_BUTTON_JS,
                 lambda r: bool(r),
-                lambda _r: self._on_composer_open(),
-                lambda: self._fail("Composer button not found"),
-                timeout_s=60,
+                lambda r: self._on_composer_media_found(r),
+                lambda: self._composer_media_not_found(),
+                timeout_s=30,
             )
+
+        def _on_composer_media_found(self, strategy) -> None:
+            self.upload_step.emit(
+                "open_composer", f"Composer media button found via {strategy}"
+            )
+            self._on_composer_open()
+
+        def _composer_media_not_found(self) -> None:
+            if self._composer_page_tried == 0:
+                # Phase 2: Page home — open the post composer, then
+                # look for the media button inside the opened composer.
+                self._composer_page_tried = 1
+                page = self._upload["page"]
+                self.upload_step.emit(
+                    "open_composer",
+                    "Media button not found on videos page — trying Page home",
+                )
+                self.view.load(QUrl(page_home_url(page)))
+                self._poll_js(
+                    _FIND_COMPOSER_OPEN_JS,
+                    lambda r: bool(r),
+                    lambda r: self._on_composer_open_found(r),
+                    lambda: self._fail_composer_not_found(),
+                    timeout_s=30,
+                )
+            else:
+                self._fail_composer_not_found()
+
+        def _on_composer_open_found(self, strategy) -> None:
+            self.upload_step.emit(
+                "open_composer",
+                f"Post composer opened via {strategy} — looking for media button",
+            )
+            self._poll_composer_media()
+
+        def _fail_composer_not_found(self) -> None:
+            try:
+                url = self.view.url().toString()
+            except Exception:
+                url = ""
+            self._fail(composer_failure_detail(url))
 
         def _on_composer_open(self) -> None:
             self.upload_step.emit("choose_file", "Composer open — file attached via chooser")

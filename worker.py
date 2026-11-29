@@ -69,6 +69,7 @@ class Part:
     scheduled_at: str = ""
     published_url: str | None = None
     error: str | None = None
+    attempts: int = 0  # upload attempts used (v1.4.3: max MAX_UPLOAD_ATTEMPTS)
     # Live progress (runtime only): 0-100 within the current stage.
     progress: int = 0
     stage: str = ""  # download|cut|upload — what `progress` measures
@@ -82,7 +83,7 @@ class Part:
         for k in (
             "file", "thumb", "title", "description", "hashtags",
             "status", "scheduled_at", "published_url", "error",
-            "progress", "stage",
+            "progress", "stage", "attempts",
         ):
             if k in d:
                 data[k] = d[k]
@@ -142,6 +143,27 @@ def build_parts_for_job(job: Job, short_title: str, description: str, hashtags: 
             )
         )
     return parts
+
+
+# Upload retries (v1.4.3): a part that fails gets ONE more attempt —
+# never an unbounded loop, never a re-upload of a part that already
+# succeeded (those are status "scheduled" and are never retried).
+MAX_UPLOAD_ATTEMPTS = 2
+
+
+def plan_retry_slots(parts: list[Part], after: datetime) -> list[datetime]:
+    """Retry slots for failed parts: 1 hour apart, in part order.
+
+    The first retry goes at the next whole hour at/after ``after`` —
+    so in-run retries land after the last part's slot, and app-start
+    retries land at the next whole hour from now. A slot in the past
+    (all original slots already passed) still works: the engine
+    uploads immediately instead of waiting.
+    """
+    if not parts:
+        return []
+    start = next_whole_hour(after)
+    return schedule_times(start, len(parts), SCHEDULE_GAP_HOURS)
 
 
 # Upload progress is step-based, not byte-based: Facebook's composer
@@ -358,6 +380,26 @@ if QT_AVAILABLE:
 
         # ------------------------------------------------------------ stages
         def _download(self, job: Job) -> None:
+            # Resumed job (v1.4.3 restore): the source video is already
+            # on disk and the part plan already exists — never
+            # re-download a 2-hour video just because the app restarted.
+            if (
+                job.source_file
+                and Path(job.source_file).exists()
+                and job.duration_s > 0
+                and job.parts
+            ):
+                job.status = "downloading"
+                log_event(
+                    f"job {job.id[:8]}: resuming — source and part plan "
+                    "already on disk, skipping download"
+                )
+                self._log(
+                    job, None, "resumed",
+                    "Resuming job — source video and part plan already on disk",
+                )
+                self._save(job)
+                return
             job.status = "downloading"
             log_event(f"job {job.id[:8]}: download started — {job.url}")
             self._save(job)
@@ -405,6 +447,17 @@ if QT_AVAILABLE:
             for part in job.parts:
                 if self._stop.is_set():
                     return
+                if part.status == "scheduled":
+                    # Already published/scheduled — never re-cut.
+                    continue
+                if (
+                    part.status == "cut"
+                    and part.file
+                    and Path(part.file).exists()
+                ):
+                    # Already cut and the file is on disk (resumed job)
+                    # — never re-cut.
+                    continue
                 part.status = "cutting"
                 part.stage = "cut"
                 part.progress = 0
@@ -465,54 +518,26 @@ if QT_AVAILABLE:
             job.status = "uploading"
             log_event(f"job {job.id[:8]}: uploading {len(job.parts)} parts")
             self._save(job)
-            if not self._selected_page:
+            # The UI sets the page when the browser window opens; a
+            # restored job (app start) may run before that — fall back
+            # to the persisted Page choice.
+            page = self._selected_page or self.state.selected_page
+            if not page:
                 raise RuntimeError("No Facebook Page selected — pick a Page first")
-            all_ok = True
+            self._selected_page = page
             for part in job.parts:
                 if self._stop.is_set():
                     return
                 if part.status != "cut":
                     continue
-                self._wait_until_slot(part)
-                if self._stop.is_set():
-                    return
-                part.status = "uploading"
-                part.stage = "upload"
-                part.progress = 0
-                self._uploading_job = job
-                self._uploading_part_no = part.no
-                self.part_changed.emit(job.id, part.no)
-                self._emit_progress(job, part.no, "upload", 0)
-                self._upload_event.clear()
-                self.request_upload.emit(self._selected_page, part.to_dict())
-                # Wait for the browser (GUI thread) to finish this part.
-                finished = self._upload_event.wait(timeout=15 * 60)
-                ok, result = self._upload_result if finished else (False, "upload timed out")
-                self._uploading_job = None
-                self._uploading_part_no = None
-                if ok:
-                    part.status = "scheduled"
-                    part.progress = 100
-                    self._emit_progress(job, part.no, "upload", 100)
-                    self._log(
-                        job, part.no, "scheduled",
-                        f"Part {part.no} uploaded & scheduled for {part.scheduled_at}",
-                        url=result,
-                    )
-                    # Delete the part file ONLY after confirmed success.
-                    doomed = plan_cleanup([part.file, part.thumb], confirmed=True)
-                    delete_files(doomed)
-                    self._log(job, part.no, "cleaned", "Part files deleted after upload")
-                else:
-                    all_ok = False
-                    part.status = "failed"
-                    part.error = result
-                    self._log(job, part.no, "failed", f"Upload failed: {result}", error=result)
-                    # File is KEPT for retry — never deleted on failure.
-                self.part_changed.emit(job.id, part.no)
-                self._save(job)
+                self._attempt_upload(job, part)
+            # Retry pass (v1.4.3): failed parts get ONE more attempt at
+            # new 1-hour-apart slots after the last part's slot.
+            # Parts that already succeeded are never touched.
+            if not self._stop.is_set():
+                self._retry_failed_parts(job)
             # Original download goes only when every part succeeded.
-            if all_ok and all(p.status == "scheduled" for p in job.parts):
+            if all(p.status == "scheduled" for p in job.parts):
                 doomed = plan_cleanup([job.source_file], confirmed=True)
                 delete_files(doomed)
                 job.status = "done"
@@ -521,6 +546,164 @@ if QT_AVAILABLE:
                 job.status = "done_with_errors"
                 self._log(job, None, "done_with_errors", "Job finished with failed parts (files kept for retry)")
             self._save(job)
+
+        def _attempt_upload(self, job: Job, part: Part) -> bool:
+            """One upload attempt for one part; True on confirmed success.
+
+            Waits for the part's slot, hands it to the browser (GUI
+            thread) and waits for the result. On success the part file
+            is deleted; on failure the file is KEPT for retry and the
+            part keeps its error. Returns False without marking the
+            part failed when the engine was stopped mid-attempt.
+            """
+            self._wait_until_slot(part)
+            if self._stop.is_set():
+                return False
+            part.attempts += 1
+            part.status = "uploading"
+            part.stage = "upload"
+            part.progress = 0
+            self._uploading_job = job
+            self._uploading_part_no = part.no
+            self.part_changed.emit(job.id, part.no)
+            self._emit_progress(job, part.no, "upload", 0)
+            self._upload_event.clear()
+            self.request_upload.emit(self._selected_page, part.to_dict())
+            # Wait for the browser (GUI thread) to finish this part.
+            finished = self._upload_event.wait(timeout=15 * 60)
+            ok, result = self._upload_result if finished else (False, "upload timed out")
+            self._uploading_job = None
+            self._uploading_part_no = None
+            if ok:
+                part.status = "scheduled"
+                part.progress = 100
+                self._emit_progress(job, part.no, "upload", 100)
+                self._log(
+                    job, part.no, "scheduled",
+                    f"Part {part.no} uploaded & scheduled for {part.scheduled_at}",
+                    url=result,
+                )
+                # Delete the part file ONLY after confirmed success.
+                doomed = plan_cleanup([part.file, part.thumb], confirmed=True)
+                delete_files(doomed)
+                self._log(job, part.no, "cleaned", "Part files deleted after upload")
+            else:
+                part.status = "failed"
+                part.error = result
+                self._log(job, part.no, "failed", f"Upload failed: {result}", error=result)
+                # File is KEPT for retry — never deleted on failure.
+            self.part_changed.emit(job.id, part.no)
+            self._save(job)
+            return ok
+
+        def _retry_failed_parts(self, job: Job) -> int:
+            """One retry pass for upload-failed parts (v1.4.3).
+
+            Only parts that failed to upload, still have their cut file
+            on disk, and have attempts left are retried — at new
+            1-hour-apart slots after the last part's slot, in part
+            order. Returns how many parts were retried.
+            """
+            failed = [
+                p for p in job.parts
+                if p.status == "failed"
+                and p.attempts < MAX_UPLOAD_ATTEMPTS
+                and p.file
+                and Path(p.file).exists()
+            ]
+            if not failed:
+                return 0
+            last_slot = datetime.now()
+            for p in job.parts:
+                try:
+                    slot = datetime.fromisoformat(p.scheduled_at)
+                except (ValueError, TypeError):
+                    continue
+                if slot > last_slot:
+                    last_slot = slot
+            slots = plan_retry_slots(failed, last_slot)
+            for part, slot in zip(failed, slots):
+                part.scheduled_at = slot.isoformat(timespec="seconds")
+                part.status = "cut"
+                part.error = None
+            self._log(
+                job, None, "retrying",
+                f"Retrying {len(failed)} failed part(s) at 1-hour-apart "
+                f"slots from {slots[0].strftime('%H:%M')}",
+            )
+            self._save(job)
+            for part in failed:
+                if self._stop.is_set():
+                    break
+                self._attempt_upload(job, part)
+            return len(failed)
+
+        def restore_failed_jobs(self) -> list[str]:
+            """Re-queue persisted jobs with failed parts (app-start retry).
+
+            On startup the engine is empty — jobs saved in state.json
+            are NOT loaded. This restores jobs that ended
+            ``done_with_errors`` (or were interrupted mid-upload):
+            parts that failed to upload (or were uploading when the
+            app closed) and still have their cut file on disk are
+            re-queued at new 1-hour-apart slots starting at the next
+            whole hour; parts still "cut" with their file on disk
+            resume at their original slots; parts already scheduled
+            are NEVER re-uploaded.
+            Returns the restored job ids. Skips everything when no
+            Facebook Page is selected (uploading without a Page would
+            just fail the job again).
+            """
+            restored: list[str] = []
+            page = self._selected_page or self.state.selected_page
+            if not page:
+                log_event("restore: no Page selected — failed parts not re-queued")
+                return restored
+            now = datetime.now()
+            for job_dict in self.state.data.get("jobs", []):
+                if job_dict.get("status") not in ("done_with_errors", "uploading"):
+                    continue
+                if any(j.id == job_dict.get("id") for j in self.jobs):
+                    continue
+                job = Job.from_dict(job_dict)
+                retryable = [
+                    p for p in job.parts
+                    if p.status in ("failed", "uploading")
+                    and p.file
+                    and Path(p.file).exists()
+                    and p.attempts < MAX_UPLOAD_ATTEMPTS
+                ]
+                # Parts still "cut" with their file on disk (job was
+                # interrupted before they were attempted) resume at
+                # their original slots — they need no new slot.
+                pending = [
+                    p for p in job.parts
+                    if p.status == "cut"
+                    and p.file
+                    and Path(p.file).exists()
+                ]
+                if not retryable and not pending:
+                    continue
+                slots = plan_retry_slots(retryable, now)
+                for part, slot in zip(retryable, slots):
+                    part.status = "cut"
+                    part.error = None
+                    part.scheduled_at = slot.isoformat(timespec="seconds")
+                job.status = "queued"
+                job.error = None
+                self.jobs.append(job)
+                self.state.upsert_job(job.to_dict())
+                restored.append(job.id)
+                log_event(
+                    f"restore: job {job.id[:8]} re-queued — "
+                    f"{len(retryable)} failed part(s) retry from "
+                    f"{slots[0].strftime('%H:%M') if slots else '—'}"
+                    + (f", {len(pending)} part(s) resume at original slots"
+                       if pending else "")
+                )
+            if restored:
+                self._ensure_running()
+            return restored
 
         def _wait_until_slot(self, part: Part) -> None:
             """Sleep until the part's slot time (~zero CPU while waiting)."""
