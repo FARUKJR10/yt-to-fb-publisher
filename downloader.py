@@ -9,13 +9,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from config import DOWNLOADS_DIR, YTDLP_FORMAT
+from config import DOWNLOADS_DIR, YTDLP_FORMAT, ffmpeg_exe
 
 
 def build_ydl_opts(out_dir: str | Path, progress_cb=None) -> dict:
     """yt-dlp options for a single high-quality MP4 download."""
     out_dir = Path(out_dir)
-    return {
+    opts = {
         "format": YTDLP_FORMAT,
         "outtmpl": str(out_dir / "%(id)s.%(ext)s"),
         "writethumbnail": True,
@@ -28,6 +28,13 @@ def build_ydl_opts(out_dir: str | Path, progress_cb=None) -> dict:
             {"key": "FFmpegThumbnailsConvertor", "format": "jpg"},
         ],
     }
+    # yt-dlp shells out to ffmpeg for the merge + thumbnail conversion.
+    # When a bundled ffmpeg exists (Windows EXE), point yt-dlp at its
+    # folder; otherwise leave it to PATH (Linux / dev runs).
+    bundled = Path(ffmpeg_exe())
+    if bundled.is_file():
+        opts["ffmpeg_location"] = str(bundled.parent)
+    return opts
 
 
 def download_video(url: str, out_dir: str | Path = DOWNLOADS_DIR, progress_cb=None) -> dict:

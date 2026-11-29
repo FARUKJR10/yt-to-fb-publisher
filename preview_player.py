@@ -216,6 +216,19 @@ class PreviewPane(QWidget):
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.raise_()
 
+        # LUT badge (v1.4): shows which grade the preview is showing,
+        # e.g. "LUT: Vivid". Hidden when no LUT is active.
+        self.lut_badge = QLabel(self)
+        self.lut_badge.setGeometry(6, FRAME_H - 26, 88, 20)
+        self.lut_badge.setStyleSheet(
+            "background: rgba(3,22,27,0.75); color: #5EEAD4; border: 1px solid"
+            " rgba(45,212,191,0.5); border-radius: 6px; font-size: 10px;"
+            " font-weight: 700;"
+        )
+        self.lut_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lut_badge.hide()
+        self.lut_badge.raise_()
+
         # Play/Pause overlay — the control the owner was missing.
         self.play_btn = QPushButton("▶", self)
         self.play_btn.setObjectName("previewplay")
@@ -284,6 +297,18 @@ class PreviewPane(QWidget):
             self._view.run_js(
                 f"window.__previewCrop({CROP_OFFSETS.get(pos, CROP_OFFSETS['center'])})"
             )
+
+    def set_lut_badge(self, name: str | None) -> None:
+        """Show which LUT the preview poster is graded with (v1.4).
+
+        ``name`` is the preset/custom label ("Vivid", "Cinematic",
+        "my-look", ...) or None to hide the badge.
+        """
+        if name:
+            self.lut_badge.setText(f"LUT: {name}")
+            self.lut_badge.show()
+        else:
+            self.lut_badge.hide()
 
     def toggle(self) -> None:
         if self._playing:

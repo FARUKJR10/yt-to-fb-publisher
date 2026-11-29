@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# PyInstaller build outputs (Windows EXE build)
+dist/
+build/
+ffmpeg/
+ffmpeg.zip
+ffmpeg-dl/

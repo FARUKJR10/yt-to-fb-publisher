@@ -15,7 +15,6 @@ engine hands the upload to it via a signal and waits for the result.
 
 from __future__ import annotations
 
-import subprocess
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -30,8 +29,11 @@ from ffmpeg_cmd import (
     build_cut_command,
     build_thumbnail_command,
     crop_filter,
+    ffmpeg_exe,
     find_font,
+    lut_filter,
     probe_duration,
+    run_quiet,
 )
 from gemini_client import generate_metadata
 from parts import (
@@ -95,6 +97,8 @@ class Job:
     duration_s: float = 0.0
     part_len_s: int = 600
     crop: str = "center"
+    speed: float = 1.0  # v1.4: playback speed multiplier (1x–5x)
+    lut_path: str = ""  # v1.4: resolved .cube file ("": no grading)
     status: str = "queued"  # queued|downloading|cutting|uploading|done|done_with_errors|failed
     parts: list = field(default_factory=list)
     source_file: str = ""
@@ -214,7 +218,9 @@ if QT_AVAILABLE:
             self.state = state_store
             self._downloader = downloader
             self._metadata_fn = metadata_fn
-            self._runner = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True))
+            # run_quiet: plain subprocess.run on Linux, and on Windows it
+            # also hides the ffmpeg console window (CREATE_NO_WINDOW).
+            self._runner = runner or run_quiet
             # cut_runner(cmd, duration_s, progress_cb) -> result with
             # returncode/stderr; when None, cuts run via _runner with no
             # live % (progress jumps to 100% on success instead).
@@ -232,12 +238,21 @@ if QT_AVAILABLE:
         def set_page(self, page: dict | None) -> None:
             self._selected_page = page
 
-        def add_job(self, url: str, part_len_s: int = 600, crop: str = "center") -> Job:
+        def add_job(
+            self,
+            url: str,
+            part_len_s: int = 600,
+            crop: str = "center",
+            speed: float = 1.0,
+            lut_path: str = "",
+        ) -> Job:
             job = Job(
                 id=uuid.uuid4().hex[:12],
                 url=url.strip(),
                 part_len_s=int(part_len_s),
                 crop=crop,
+                speed=float(speed),
+                lut_path=lut_path or "",
                 created_at=datetime.now().isoformat(timespec="seconds"),
             )
             self.jobs.append(job)
@@ -396,13 +411,17 @@ if QT_AVAILABLE:
                 self.part_changed.emit(job.id, part.no)
                 self._emit_progress(job, part.no, "cut", 0)
                 out = PARTS_DIR / f"{job.id}_part{part.no:02d}.mp4"
+                dur = part.end_s - part.start_s
                 cmd = build_cut_command(
-                    job.source_file, part.start_s,
-                    part.end_s - part.start_s, job.crop, out,
+                    job.source_file, part.start_s, dur, job.crop, out,
+                    speed=job.speed,
+                    lut_path=job.lut_path or None,
                 )
                 if self._cut_runner is not None:
+                    # Progress is measured in OUTPUT time: at 2x a 600s
+                    # part encodes to 300s, so the total is dur / speed.
                     res = self._cut_runner(
-                        cmd, part.end_s - part.start_s,
+                        cmd, dur / job.speed,
                         lambda pct: self._emit_progress(job, part.no, "cut", pct),
                     )
                 else:
@@ -413,17 +432,23 @@ if QT_AVAILABLE:
                     self._log(job, part.no, "failed", "Cut failed", error=part.error)
                     continue
                 part.file = str(out)
-                # Thumbnail: main thumbnail reused, "Part N" overlaid.
+                # Thumbnail: main thumbnail reused, "Part N" overlaid —
+                # graded with the same LUT as the video (v1.4) so the
+                # Facebook post thumbnail matches the graded video.
                 if job.thumb_source and Path(job.thumb_source).exists():
                     thumb_out = PARTS_DIR / f"{job.id}_part{part.no:02d}.jpg"
                     if font:
                         tcmd = build_thumbnail_command(
-                            job.thumb_source, part.no, thumb_out, font
+                            job.thumb_source, part.no, thumb_out, font,
+                            lut_path=job.lut_path or None,
                         )
                     else:
+                        thumb_vf = f"{crop_filter('center')},scale=1080:1920"
+                        if job.lut_path:
+                            thumb_vf += f",{lut_filter(job.lut_path)}"
                         tcmd = [
-                            "ffmpeg", "-y", "-i", str(job.thumb_source),
-                            "-vf", f"{crop_filter('center')},scale=1080:1920",
+                            ffmpeg_exe(), "-y", "-i", str(job.thumb_source),
+                            "-vf", thumb_vf,
                             "-frames:v", "1", str(thumb_out),
                         ]
                     tres = self._runner(tcmd)

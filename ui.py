@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -43,16 +44,26 @@ from PySide6.QtWidgets import (
 )
 
 from crashlog import crash_log_path, log_event
-from ffmpeg_cmd import run_ffmpeg_with_progress
+from ffmpeg_cmd import grade_thumbnail, run_ffmpeg_with_progress
 from config import (
     APP_NAME,
     CACHE_DIR,
     CROP_POSITIONS,
     DEFAULT_CROP,
+    DEFAULT_SPEED,
     MAX_PART_LENGTH_MIN,
     MIN_PART_LENGTH_MIN,
     PART_LENGTH_STEP_MIN,
+    SPEED_STEPS,
     WEBENGINE_PROFILE_DIR,
+)
+from lut import (
+    CUSTOM_LUT,
+    LUT_PRESETS,
+    list_lut_presets,
+    resolve_lut,
+    speed_label,
+    validate_cube_file,
 )
 from parts import format_duration, part_count
 from player import ClipPlayerDialog
@@ -433,6 +444,11 @@ class MainWindow(QMainWindow):
         self._video_info: dict | None = None
         self._errors = 0
         self._row_bars: dict[tuple[str, int], QProgressBar] = {}
+        # LUT preview grading (v1.4): the ORIGINAL thumbnail image, so
+        # switching LUTs re-grades from the ungraded source; _thumb_token
+        # guards against stale async grades (switch LUT twice quickly).
+        self._thumb_img: QImage | None = None
+        self._thumb_token = 0
         self._build_ui()
         self._refresh_page_pill()
         self._refresh_statusbar()
@@ -643,6 +659,46 @@ class MainWindow(QMainWindow):
         self.bignum = QLabel("— parts")
         self.bignum.setObjectName("bignum")
         lay.addWidget(self.bignum)
+
+        # video speed (v1.4): 1x–5x, steps 1, 1.5, 2, 2.5, 3, 4, 5.
+        # Speed changes how fast the video plays only — part count and
+        # the 1-hour-apart schedule stay the same.
+        sp_lbl = QLabel("VIDEO SPEED")
+        sp_lbl.setObjectName("lbl")
+        lay.addWidget(sp_lbl)
+        speed_row = QHBoxLayout()
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setRange(0, len(SPEED_STEPS) - 1)
+        self.speed_slider.setSingleStep(1)
+        self.speed_slider.setPageStep(1)
+        self.speed_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.speed_slider.setTickInterval(1)
+        self.speed_slider.setValue(self._speed_index(self.state.speed))
+        self.speed_slider.valueChanged.connect(self._on_speed)
+        speed_row.addWidget(self.speed_slider, 1)
+        self.speed_label = QLabel(speed_label(self.state.speed))
+        self.speed_label.setObjectName("sub")
+        self.speed_label.setMinimumWidth(110)
+        speed_row.addWidget(self.speed_label)
+        lay.addLayout(speed_row)
+
+        # colour grading (v1.4): LUT presets + a custom .cube file.
+        # Picking a LUT grades the preview thumbnail live (see
+        # _refresh_preview_thumb) so the owner sees the look before
+        # cutting — nothing is cut or uploaded until START.
+        lut_lbl = QLabel("COLOUR GRADING (LUT)")
+        lut_lbl.setObjectName("lbl")
+        lay.addWidget(lut_lbl)
+        self.lut_combo = QComboBox()
+        self.lut_combo.addItems(list(list_lut_presets()) + ["Choose .cube file…"])
+        self.lut_hint = QLabel("No grading — video keeps its original colours.")
+        self.lut_hint.setObjectName("sub")
+        self.lut_hint.setWordWrap(True)
+        self._sync_lut_combo()
+        self.lut_combo.currentTextChanged.connect(self._on_lut_changed)
+        lay.addWidget(self.lut_combo)
+        lay.addWidget(self.lut_hint)
+
         self.tags_row = QHBoxLayout()
         lay.addLayout(self.tags_row)
         lay.addStretch(1)
@@ -800,7 +856,10 @@ class MainWindow(QMainWindow):
         if error:
             log_event(f"thumbnail fetch FAILED: {error}")
             return
-        self.preview.set_thumbnail(img)
+        # Keep the ORIGINAL: LUT grading always re-grades from it, so
+        # switching LUTs never stacks grades on grades.
+        self._thumb_img = img
+        self._refresh_preview_thumb()
 
     def _on_slider(self):
         mins = self.slider.value()
@@ -811,6 +870,158 @@ class MainWindow(QMainWindow):
             self.bignum.setText(f"{n} parts  •  {dur} ÷ {mins} min")
         else:
             self.bignum.setText(f"{mins} min / part — paste a link to count parts")
+
+    # ------------------------------------------------------------ speed / LUT (v1.4)
+    @staticmethod
+    def _speed_index(speed: float) -> int:
+        """Slider position (0..6) for a speed value."""
+        return min(range(len(SPEED_STEPS)), key=lambda i: abs(SPEED_STEPS[i] - speed))
+
+    def _on_speed(self):
+        speed = SPEED_STEPS[self.speed_slider.value()]
+        self.state.speed = speed
+        self.speed_label.setText(speed_label(speed))
+
+    def _lut_combo_text(self) -> str:
+        """The combo's current text, without the 'Custom: ' prefix."""
+        text = self.lut_combo.currentText()
+        if text.startswith("Custom: "):
+            return CUSTOM_LUT
+        return text
+
+    def _sync_lut_combo(self) -> None:
+        """Select the combo entry matching the stored LUT choice.
+
+        A stored custom .cube gets its own "Custom: <basename>" entry
+        (inserted before "Choose .cube file…"); presets select by name.
+        """
+        self.lut_combo.blockSignals(True)
+        try:
+            # Drop any stale custom entry first.
+            for i in range(self.lut_combo.count()):
+                if self.lut_combo.itemText(i).startswith("Custom: "):
+                    self.lut_combo.removeItem(i)
+                    break
+            if self.state.lut == CUSTOM_LUT and self.state.lut_custom_path:
+                name = Path(self.state.lut_custom_path).stem or "custom"
+                idx = self.lut_combo.count() - 1  # before "Choose .cube file…"
+                self.lut_combo.insertItem(idx, f"Custom: {name}")
+                self.lut_combo.setCurrentIndex(idx)
+            elif self.state.lut in LUT_PRESETS:
+                self.lut_combo.setCurrentText(self.state.lut)
+            else:
+                self.lut_combo.setCurrentText("None")
+        finally:
+            self.lut_combo.blockSignals(False)
+        self._update_lut_hint()
+
+    def _update_lut_hint(self) -> None:
+        lut_path = resolve_lut(self.state.lut, self.state.lut_custom_path)
+        if lut_path is None:
+            self.lut_hint.setText("No grading — video keeps its original colours.")
+        elif self.state.lut == CUSTOM_LUT:
+            self.lut_hint.setText(f"Custom LUT: {Path(self.state.lut_custom_path).name}")
+        else:
+            self.lut_hint.setText(
+                f"{self.state.lut} grade — preview shows the graded look."
+            )
+
+    def _on_lut_changed(self, text: str):
+        if text == "Choose .cube file…":
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Choose a .cube LUT", "", "LUT files (*.cube)"
+            )
+            if not path:
+                # Cancelled — back to the previous choice, no change.
+                self._sync_lut_combo()
+                return
+            if not validate_cube_file(path):
+                QMessageBox.warning(
+                    self, APP_NAME,
+                    "That file is not a valid .cube LUT.\n"
+                    "Pick a real .cube file (LUT_3D_SIZE + colour data).",
+                )
+                self._sync_lut_combo()
+                return
+            self.state.lut = CUSTOM_LUT
+            self.state.lut_custom_path = path
+            self._sync_lut_combo()
+            log_event(f"LUT selected: custom {Path(path).name}")
+        else:
+            self.state.lut = self._lut_combo_text()
+            if self.state.lut != CUSTOM_LUT:
+                self.state.lut_custom_path = ""
+            log_event(f"LUT selected: {self.state.lut}")
+        self._update_lut_hint()
+        self._refresh_preview_thumb()
+
+    def _refresh_preview_thumb(self) -> None:
+        """Show the (possibly LUT-graded) thumbnail in the preview pane.
+
+        No thumbnail yet -> nothing to do; the thumb is (re)graded
+        when it arrives in _on_thumb. With no LUT the original is
+        shown; with a LUT the thumbnail is graded with ffmpeg (the
+        exact same lut3d the cut uses — WYSIWYG) off the GUI thread.
+        """
+        img = self._thumb_img
+        if img is None or img.isNull():
+            return
+        lut_path = resolve_lut(self.state.lut, self.state.lut_custom_path)
+        if lut_path is None:
+            self.preview.set_thumbnail(img)
+            self.preview.set_lut_badge(None)
+            return
+        # Grade a PNG copy of the thumbnail off the GUI thread. The
+        # token drops stale results (LUT switched twice quickly).
+        self._thumb_token += 1
+        token = self._thumb_token
+        src = CACHE_DIR / "preview_thumb.png"
+        graded = CACHE_DIR / "preview_thumb_graded.png"
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            img.save(str(src), "PNG")
+        except Exception as exc:  # noqa: BLE001 - fall back to ungraded
+            log_event(f"LUT preview save FAILED: {exc}")
+            self.preview.set_thumbnail(img)
+            return
+        label = (
+            self.state.lut
+            if self.state.lut != CUSTOM_LUT
+            else Path(self.state.lut_custom_path).stem
+        )
+        self.preview.set_lut_badge(label)
+        run_async(
+            lambda: self._grade_thumb_file(str(src), str(lut_path), str(graded)),
+            lambda result, error: self._on_graded_thumb(result, error, token),
+        )
+
+    @staticmethod
+    def _grade_thumb_file(src: str, lut_path: str, out: str):
+        """Worker-thread step: grade the PNG, return it as a QImage.
+
+        Returns None when grading fails (caller falls back to the
+        original thumbnail). QImage is thread-safe; only QPixmap is
+        GUI-thread-only, and that conversion happens in the callback.
+        """
+        if not grade_thumbnail(src, lut_path, out):
+            return None
+        img = QImage()
+        if not img.load(out):
+            return None
+        return img
+
+    def _on_graded_thumb(self, img, error, token: int):
+        if token != self._thumb_token:
+            return  # stale — a newer LUT was picked meanwhile
+        if error or img is None or img.isNull():
+            log_event(f"LUT preview grade FAILED: {error}")
+            if self._thumb_img is not None:
+                self.preview.set_thumbnail(self._thumb_img)
+            self.preview_hint.setText(
+                "LUT preview failed — the video will still be graded at cut time."
+            )
+            return
+        self.preview.set_thumbnail(img)
 
     def _on_crop(self, pos: str):
         self.state.crop_position = pos
@@ -860,7 +1071,14 @@ class MainWindow(QMainWindow):
         if not self._video_info or self._video_info.get("webpage_url", "") not in url:
             # Info not loaded yet — still start; the engine downloads anyway.
             pass
-        job = self.engine.add_job(url, self.slider.value() * 60, self.state.crop_position)
+        lut_path = resolve_lut(self.state.lut, self.state.lut_custom_path)
+        job = self.engine.add_job(
+            url,
+            self.slider.value() * 60,
+            self.state.crop_position,
+            speed=self.state.speed,
+            lut_path=str(lut_path) if lut_path else "",
+        )
         self._current_job = job
         self._rebuild_queue()
         self.report_box.append(f"Job {job.id[:8]} started — downloading…")

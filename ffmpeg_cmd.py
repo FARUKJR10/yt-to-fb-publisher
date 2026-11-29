@@ -9,6 +9,7 @@ Commands are built as argv lists (no shell) so filenames are safe.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -17,9 +18,41 @@ from config import (
     FFMPEG_PRESET,
     FFMPEG_THREADS,
     FONT_FILE,
+    IS_WINDOWS,
     OUT_HEIGHT,
     OUT_WIDTH,
+    WINDOWS_FONT_FILES,
+    ffmpeg_exe,
+    ffprobe_exe,
 )
+from lut import atempo_chain, speed_video_filter
+
+
+def run_quiet(cmd, **kwargs):
+    """subprocess.run that never flashes a console window on Windows.
+
+    On Windows a plain subprocess.run of a console program (ffmpeg)
+    pops a black console window on every cut — CREATE_NO_WINDOW
+    suppresses it. On Linux this is a plain subprocess.run.
+    """
+    if IS_WINDOWS:
+        kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+    return subprocess.run(cmd, **kwargs)
+
+
+def escape_filter_path(path: str | Path) -> str:
+    """Escape a file path for use inside an ffmpeg filter argument.
+
+    ffmpeg's filter parser treats ':' as an option separator and '\\'
+    as an escape character, so a Windows path like
+    C:\\Windows\\Fonts\\arial.ttf must become C\\:/Windows/Fonts/arial.ttf
+    (backslashes -> slashes, drive colon escaped). Linux paths pass
+    through unchanged.
+    """
+    p = str(path).replace("\\", "/")
+    if len(p) >= 2 and p[1] == ":":
+        p = p[0] + "\\:" + p[2:]
+    return p
 
 # ---------------------------------------------------------------- crop
 # crop=ih*9/16:ih:x:0  — window height = full frame height, window width
@@ -47,6 +80,18 @@ def vertical_filter(position: str) -> str:
     return f"{crop_filter(position)},scale={OUT_WIDTH}:{OUT_HEIGHT}"
 
 
+def lut_filter(lut_path: str | Path) -> str:
+    """ffmpeg lut3d filter for a .cube file.
+
+    The path goes through escape_filter_path (a bare ':' inside a
+    filter value breaks ffmpeg's filter parser — the same colon
+    problem as the Windows font path), and a single quote is escaped
+    too so a user-picked .cube under a path with "'" still works.
+    """
+    p = escape_filter_path(lut_path).replace("'", "\\'")
+    return f"lut3d=file={p}"
+
+
 # ---------------------------------------------------------------- commands
 
 def build_cut_command(
@@ -55,25 +100,48 @@ def build_cut_command(
     duration_s: float,
     crop_position: str,
     output_path: str | Path,
+    speed: float = 1.0,
+    lut_path: str | Path | None = None,
 ) -> list[str]:
     """ffmpeg argv: cut one part and convert it to 9:16 1080x1920.
 
     ``-ss`` before ``-i`` = fast keyframe seek; ``-t`` caps the part
     length; threads are capped so a 3.6 GB laptop stays responsive.
+
+    ``speed`` (v1.4): 1x–5x playback speed — video ``setpts`` + chained
+    ``atempo`` (no filter at all at 1x). ``lut_path`` (v1.4): a .cube
+    file applied with ``lut3d`` (None = no grading). Two ``-t`` caps:
+    the input-side one stops reading at the source window end (without
+    it, at 2x ffmpeg would read 1200s of source to fill a 600s output
+    cap and the part would swallow the next part's content); the
+    output-side one is the same cap in output time, harmless at speed.
     """
     if duration_s <= 0:
         raise ValueError("duration must be > 0")
-    return [
-        "ffmpeg",
+    vf = vertical_filter(crop_position)
+    setpts = speed_video_filter(speed)
+    if setpts:
+        vf += f",{setpts}"
+    if lut_path:
+        vf += f",{lut_filter(lut_path)}"
+    argv = [
+        ffmpeg_exe(),
         "-y",
         "-ss",
         f"{start_s:.3f}",
+        "-t",
+        f"{duration_s:.3f}",
         "-i",
         str(input_path),
         "-t",
         f"{duration_s:.3f}",
         "-vf",
-        vertical_filter(crop_position),
+        vf,
+    ]
+    chain = atempo_chain(speed)
+    if chain:
+        argv += ["-af", chain]
+    argv += [
         "-c:v",
         "libx264",
         "-preset",
@@ -90,6 +158,7 @@ def build_cut_command(
         "+faststart",
         str(output_path),
     ]
+    return argv
 
 
 def build_thumbnail_command(
@@ -97,35 +166,89 @@ def build_thumbnail_command(
     part_no: int,
     output_path: str | Path,
     font_file: str = FONT_FILE,
+    lut_path: str | Path | None = None,
 ) -> list[str]:
     """ffmpeg argv: 9:16 thumbnail with a "Part N" label overlaid.
 
     The main YouTube thumbnail is reused for every part; only the
     "Part N" text changes. If the font file is missing, the caller
     should fall back to a plain crop (see ``thumbnail_filter``).
+    ``lut_path`` (v1.4): grades the thumbnail with the same LUT as the
+    video, so the Facebook post thumbnail matches the graded video.
     """
     return [
-        "ffmpeg",
+        ffmpeg_exe(),
         "-y",
         "-i",
         str(image_path),
         "-vf",
-        thumbnail_filter(part_no, font_file),
+        thumbnail_filter(part_no, font_file, lut_path),
         "-frames:v",
         "1",
         str(output_path),
     ]
 
 
-def thumbnail_filter(part_no: int, font_file: str = FONT_FILE) -> str:
-    """9:16 crop + scale + "Part N" text box at the bottom."""
+def thumbnail_filter(
+    part_no: int,
+    font_file: str = FONT_FILE,
+    lut_path: str | Path | None = None,
+) -> str:
+    """9:16 crop + scale + optional LUT grade + "Part N" text box.
+
+    The LUT goes BEFORE drawtext, so the photo is graded but the
+    "Part N" label stays clean white on black.
+    """
     text = f"Part {part_no}"
+    chain = f"{crop_filter('center')},scale={OUT_WIDTH}:{OUT_HEIGHT}"
+    if lut_path:
+        chain += f",{lut_filter(lut_path)}"
     drawtext = (
-        f"drawtext=fontfile={font_file}:text='{text}':"
+        f"drawtext=fontfile={escape_filter_path(font_file)}:text='{text}':"
         "fontcolor=white:fontsize=96:box=1:boxcolor=black@0.6:"
         "boxborderw=24:x=(w-text_w)/2:y=h-220"
     )
-    return f"{crop_filter('center')},scale={OUT_WIDTH}:{OUT_HEIGHT},{drawtext}"
+    return f"{chain},{drawtext}"
+
+
+# ---------------------------------------------------------------- LUT preview
+
+def build_lut_preview_command(
+    image_path: str | Path,
+    lut_path: str | Path,
+    output_path: str | Path,
+) -> list[str]:
+    """ffmpeg argv: grade ONE still image with a .cube LUT (v1.4).
+
+    Used for the live LUT preview: the thumbnail is graded with the
+    exact same lut3d filter the cut uses, so the preview is WYSIWYG.
+    """
+    return [
+        ffmpeg_exe(),
+        "-y",
+        "-i",
+        str(image_path),
+        "-vf",
+        lut_filter(lut_path),
+        "-frames:v",
+        "1",
+        str(output_path),
+    ]
+
+
+def grade_thumbnail(
+    image_path: str | Path,
+    lut_path: str | Path,
+    output_path: str | Path,
+    runner=run_quiet,
+) -> bool:
+    """Grade ``image_path`` with ``lut_path`` into ``output_path``.
+
+    Returns True only when ffmpeg succeeded AND the output file exists.
+    ``runner`` is injectable for tests (a fake that copies the file).
+    """
+    res = runner(build_lut_preview_command(image_path, lut_path, output_path))
+    return res.returncode == 0 and Path(output_path).is_file()
 
 
 # ---------------------------------------------------------------- probe
@@ -145,8 +268,13 @@ def run_ffmpeg_with_progress(cmd, total_s: float, progress_cb, timeout=None):
     argv = list(cmd)
     # Insert the progress flags before the output path (last arg).
     argv[-1:-1] = ["-progress", "pipe:1", "-nostats"]
+    popen_kwargs: dict = {}
+    if IS_WINDOWS:
+        # No black console window flashing on every cut.
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     proc = subprocess.Popen(
-        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        **popen_kwargs,
     )
     last_pct = -1
     try:
@@ -173,7 +301,7 @@ def run_ffmpeg_with_progress(cmd, total_s: float, progress_cb, timeout=None):
 def probe_duration(path: str | Path) -> float:
     """Video duration in seconds via ffprobe (raises on failure)."""
     cmd = [
-        "ffprobe",
+        ffprobe_exe(),
         "-v",
         "quiet",
         "-print_format",
@@ -181,13 +309,24 @@ def probe_duration(path: str | Path) -> float:
         "-show_format",
         str(path),
     ]
-    out = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    out = run_quiet(cmd, capture_output=True, text=True, check=True)
     data = json.loads(out.stdout)
     return float(data["format"]["duration"])
 
 
 def find_font() -> str | None:
-    """Best available bold font for the thumbnail overlay, or None."""
+    """Best available bold font for the thumbnail overlay, or None.
+
+    Linux: the DejaVu Bold shipped with Debian/Kali. Windows: Arial
+    Bold, then plain Arial (both ship with every Windows 10 install).
+    """
+    if IS_WINDOWS:
+        windir = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        for name in WINDOWS_FONT_FILES:
+            cand = windir / "Fonts" / name
+            if cand.is_file():
+                return str(cand)
+        return None
     if Path(FONT_FILE).exists():
         return FONT_FILE
     return None

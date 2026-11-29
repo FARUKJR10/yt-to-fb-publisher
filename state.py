@@ -23,6 +23,8 @@ from pathlib import Path
 from config import (
     DEFAULT_CROP,
     DEFAULT_PART_LENGTH_MIN,
+    DEFAULT_SPEED,
+    SPEED_STEPS,
     STATE_FILE,
 )
 
@@ -33,6 +35,9 @@ def _default_state() -> dict:
         "gemini_api_key": "",
         "part_length_min": DEFAULT_PART_LENGTH_MIN,
         "crop_position": DEFAULT_CROP,
+        "speed": DEFAULT_SPEED,
+        "lut": "None",
+        "lut_custom_path": "",
         "selected_page": None,  # {"id": str, "name": str, "url": str}
         "jobs": [],  # list of job dicts (see worker.Job.to_dict)
         "report": [],  # list of {time, job_id, part_no, status, detail, url, error}
@@ -109,6 +114,42 @@ class StateStore:
     @crop_position.setter
     def crop_position(self, value: str) -> None:
         self.data["crop_position"] = value
+        self.save()
+
+    @property
+    def speed(self) -> float:
+        """Playback speed multiplier (v1.4), one of SPEED_STEPS."""
+        try:
+            v = float(self.data.get("speed", DEFAULT_SPEED))
+        except (TypeError, ValueError):
+            return DEFAULT_SPEED
+        # Snap to the nearest valid step (guards hand-edited state files).
+        return min(SPEED_STEPS, key=lambda s: abs(s - v))
+
+    @speed.setter
+    def speed(self, value: float) -> None:
+        self.data["speed"] = float(value)
+        self.save()
+
+    @property
+    def lut(self) -> str:
+        """LUT preset name (v1.4): "None", "Vivid", "Cinematic",
+        "Warm", "Cool", or "Custom" (see lut_custom_path)."""
+        return self.data.get("lut", "None") or "None"
+
+    @lut.setter
+    def lut(self, value: str) -> None:
+        self.data["lut"] = value
+        self.save()
+
+    @property
+    def lut_custom_path(self) -> str:
+        """Owner-picked .cube file when lut == "Custom" (else "")."""
+        return self.data.get("lut_custom_path", "")
+
+    @lut_custom_path.setter
+    def lut_custom_path(self, value: str) -> None:
+        self.data["lut_custom_path"] = value
         self.save()
 
     # ------------------------------------------------------------ Page selection

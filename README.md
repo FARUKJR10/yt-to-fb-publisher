@@ -102,6 +102,36 @@ memory, Gemini fallback, and a UI smoke test (offscreen launch).
 - Gemini output is a draft used as-is (your decision: fully automatic).
 - First real test should be ONE of your own videos to ONE Page.
 
+## Windows EXE
+
+The same code also builds as a Windows EXE for Windows 10 (Intel i3
+6th gen) — the Linux app is unchanged. PyInstaller cannot
+cross-compile from Linux, so the build runs on GitHub Actions:
+
+- Workflow: `.github/workflows/build-windows-exe.yml` — run it manually
+  from the Actions tab, or push a version tag (`v1.4.0`).
+- It downloads ffmpeg from gyan.dev (release essentials), bundles
+  `ffmpeg.exe` + `ffprobe.exe` inside the bundle's `_internal` folder,
+  builds a one-folder bundle with `yt-to-fb-publisher.spec`, and
+  uploads the zip as a build artifact
+  (`YT-to-FB-Publisher-Faruk-v1.4.0-windows.zip`).
+- On Windows: unzip, double-click `YT to FB Publisher-Faruk.exe`.
+  State lives under `%APPDATA%\yt-to-fb-publisher` and work files under
+  `%LOCALAPPDATA%\yt-to-fb-publisher`; the Facebook login session is
+  kept there and never deleted by auto-cleanup, same as Linux.
+
+## v1.4 — speed + LUT colour grading
+
+- **Video speed slider (1x–5x):** steps 1, 1.5, 2, 2.5, 3, 4, 5.
+  Applied at cut time (ffmpeg `setpts` + chained `atempo`). Part count
+  and the 1-hour-apart schedule are unchanged.
+- **Colour grading (LUT):** presets None / Vivid / Cinematic / Warm /
+  Cool — real `.cube` files under `luts/` (regenerate with
+  `python3 luts/generate_luts.py`) — plus "Choose .cube file…" for a
+  custom LUT. Applied at cut time with ffmpeg `lut3d` (and to the part
+  thumbnails too). Selecting a LUT grades the preview thumbnail live,
+  so the owner sees the look before cutting.
+
 ## Files
 
 | File | What it is |
