@@ -112,7 +112,7 @@ def test_cut_command_lut():
         "in.mp4", 0, 600, "center", "out.mp4",
         lut_path="/somewhere/vivid.cube",
     )
-    assert "lut3d=file=/somewhere/vivid.cube" in _vf(cmd)
+    assert "lut3d=file='/somewhere/vivid.cube'" in _vf(cmd)
     assert "-af" not in cmd  # speed still 1x
 
 
@@ -123,24 +123,24 @@ def test_cut_command_speed_and_lut_combined():
     )
     vf = _vf(cmd)
     assert "setpts=PTS/4" in vf
-    assert "lut3d=file=/somewhere/cinematic.cube" in vf
+    assert "lut3d=file='/somewhere/cinematic.cube'" in vf
     assert cmd[cmd.index("-af") + 1] == "atempo=2,atempo=2"
 
 
 def test_lut_filter_escapes_windows_path():
     # A bare C: inside a filter value breaks ffmpeg's filter parser.
     assert lut_filter(r"C:\Users\Faruk\luts\vivid.cube") == (
-        "lut3d=file=C\\:/Users/Faruk/luts/vivid.cube"
+        "lut3d=file='C\\:/Users/Faruk/luts/vivid.cube'"
     )
     assert lut_filter("/home/faruk/luts/vivid.cube") == (
-        "lut3d=file=/home/faruk/luts/vivid.cube"
+        "lut3d=file='/home/faruk/luts/vivid.cube'"
     )
 
 
 def test_thumbnail_filter_lut_grades_photo_not_text():
     f = thumbnail_filter(3, "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                          lut_path="/somewhere/vivid.cube")
-    assert "lut3d=file=/somewhere/vivid.cube" in f
+    assert "lut3d=file='/somewhere/vivid.cube'" in f
     # LUT before drawtext: the photo is graded, the label stays clean.
     assert f.index("lut3d") < f.index("drawtext")
     assert "Part 3" in f
@@ -154,7 +154,7 @@ def test_thumbnail_command_passes_lut():
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         lut_path="/somewhere/cool.cube",
     )
-    assert "lut3d=file=/somewhere/cool.cube" in _vf(cmd)
+    assert "lut3d=file='/somewhere/cool.cube'" in _vf(cmd)
 
 
 # ------------------------------------------------------------------ .cube files
@@ -292,7 +292,7 @@ def test_grade_thumbnail_failing_runner_returns_false(tmp_path):
 def test_build_lut_preview_command_shape():
     cmd = build_lut_preview_command("in.png", "/l/vivid.cube", "out.png")
     assert cmd[0] == "ffmpeg"
-    assert "lut3d=file=/l/vivid.cube" in cmd[cmd.index("-vf") + 1]
+    assert "lut3d=file='/l/vivid.cube'" in cmd[cmd.index("-vf") + 1]
     assert cmd[-1] == "out.png"
 
 
@@ -408,7 +408,7 @@ def test_engine_cuts_with_speed_and_lut(qapp, tmp_state, tmp_path, monkeypatch):
     cmd, total_s = seen[0]
     vf = cmd[cmd.index("-vf") + 1]
     assert "setpts=PTS/2" in vf
-    assert f"lut3d=file={lut}" in vf
+    assert f"lut3d=file='{lut}'" in vf
     assert cmd[cmd.index("-af") + 1] == "atempo=2"
     # Progress total is OUTPUT time: 600s of source at 2x -> 300s.
     assert total_s == pytest.approx(300.0)
