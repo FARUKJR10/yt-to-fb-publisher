@@ -87,9 +87,15 @@ def lut_filter(lut_path: str | Path) -> str:
     filter value breaks ffmpeg's filter parser — the same colon
     problem as the Windows font path), and a single quote is escaped
     too so a user-picked .cube under a path with "'" still works.
+
+    The escaped path is wrapped in single quotes: ffmpeg's filter
+    parser REJECTS the unquoted escaped-colon form
+    (``lut3d=file=C\\:/...`` -> "No option name near '/...'"), while
+    the quoted form (``lut3d=file='C\\:/...'``) parses fine — proven
+    with the real Windows ffmpeg.exe (v1.4.1).
     """
     p = escape_filter_path(lut_path).replace("'", "\\'")
-    return f"lut3d=file={p}"
+    return f"lut3d=file='{p}'"
 
 
 # ---------------------------------------------------------------- commands
@@ -203,8 +209,13 @@ def thumbnail_filter(
     chain = f"{crop_filter('center')},scale={OUT_WIDTH}:{OUT_HEIGHT}"
     if lut_path:
         chain += f",{lut_filter(lut_path)}"
+    # fontfile is single-quoted like the lut3d path: the unquoted
+    # escaped-colon form (fontfile=C\:/...) is rejected by ffmpeg's
+    # filter parser on Windows (v1.4.1). A "'" in the font path is
+    # escaped so it survives inside the quotes.
+    font = escape_filter_path(font_file).replace("'", "\\'")
     drawtext = (
-        f"drawtext=fontfile={escape_filter_path(font_file)}:text='{text}':"
+        f"drawtext=fontfile='{font}':text='{text}':"
         "fontcolor=white:fontsize=96:box=1:boxcolor=black@0.6:"
         "boxborderw=24:x=(w-text_w)/2:y=h-220"
     )

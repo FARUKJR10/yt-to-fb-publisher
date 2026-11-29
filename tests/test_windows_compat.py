@@ -101,13 +101,13 @@ def test_escape_filter_path_linux_unchanged():
 
 def test_thumbnail_filter_escapes_windows_font_path():
     vf = thumbnail_filter(2, r"C:\Windows\Fonts\arialbd.ttf")
-    assert "fontfile=C\\:/Windows/Fonts/arialbd.ttf" in vf
+    assert "fontfile='C\\:/Windows/Fonts/arialbd.ttf'" in vf
     assert "Part 2" in vf
 
 
 def test_thumbnail_filter_linux_font_unchanged():
     vf = thumbnail_filter(2)
-    assert "fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" in vf
+    assert "fontfile='/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'" in vf
 
 
 def test_find_font_linux_returns_existing_or_none():
