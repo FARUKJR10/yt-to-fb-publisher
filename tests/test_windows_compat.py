@@ -32,15 +32,29 @@ def test_ffmpeg_exe_is_plain_name_on_linux_dev():
     assert config.ffprobe_exe() == "ffprobe"
 
 
-def test_ffmpeg_exe_prefers_bundled_binary(monkeypatch, tmp_path):
-    # Linux branch: the bundled binary is named "ffmpeg".
+def test_ffmpeg_exe_uses_bundled_binary_when_no_system_ffmpeg(monkeypatch, tmp_path):
+    # Linux branch (v1.4.5): the bundled binary is the FALLBACK — it
+    # is used only when no system ffmpeg is on PATH. Simulate that
+    # with shutil.which returning None.
     fake = tmp_path / "ffmpeg"
     fake.write_bytes(b"fake")
     monkeypatch.setattr(config, "app_base_dir", lambda: tmp_path)
+    monkeypatch.setattr(config.shutil, "which", lambda name: None)
     assert config.ffmpeg_exe() == str(fake)
     fake2 = tmp_path / "ffprobe"
     fake2.write_bytes(b"fake")
     assert config.ffprobe_exe() == str(fake2)
+
+
+def test_ffmpeg_exe_system_ffmpeg_wins_over_bundled(monkeypatch, tmp_path):
+    # Linux branch (v1.4.5): when a system ffmpeg is on PATH (the
+    # maintained apt build on Kali), it wins over a bundled binary.
+    fake = tmp_path / "ffmpeg"
+    fake.write_bytes(b"fake")
+    monkeypatch.setattr(config, "app_base_dir", lambda: tmp_path)
+    monkeypatch.setattr(config.shutil, "which", lambda name: "/usr/bin/" + name)
+    assert config.ffmpeg_exe() == "ffmpeg"
+    assert config.ffprobe_exe() == "ffprobe"
 
 
 def test_ffmpeg_exe_windows_branch_prefers_bundled_exe(monkeypatch, tmp_path):
