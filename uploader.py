@@ -27,12 +27,19 @@ media button on the Page videos tab (language-independent selectors
 first, English fallbacks last); if that finds nothing, the Page home
 is loaded, the post composer is opened, and the media button is
 looked for inside the opened composer. A failure logs the page URL it
-was on, so the next failure is diagnosable from app.log. If a step
-fails after retries, the part is marked failed, its file is KEPT for
-retry, and the engine retries failed parts once — at 1-hour-apart
-slots after the last part, and again on the next app start. Only a
-real run on his laptop, logged into his own account, can prove the
-flow end-to-end — this code cannot be fully verified from this VM.
+was on, so the next failure is diagnosable from app.log. The file
+attach (v1.4.4) is equally defensive: the pending file is answered to
+EVERY chooser call until the attach is verified (Facebook can trigger
+the chooser twice), a second file trigger is tried when the chooser
+never opened, and the attach is verified by a diagnostic (file input
+with files, or a video preview once the chooser was answered — the
+input alone is not trusted, because Facebook's React can unmount it
+after reading the file). If a step fails after retries, the part is
+marked failed, its file is KEPT for retry, and the engine retries
+failed parts once — at 1-hour-apart slots after the last part, and
+again on the next app start. Only a real run on his laptop, logged
+into his own account, can prove the flow end-to-end — this code cannot
+be fully verified from this VM.
 """
 
 from __future__ import annotations
@@ -131,6 +138,95 @@ def composer_failure_detail(url: str) -> str:
         "Composer button not found — tried the Page videos tab and "
         f"the Page home (last page: {where})"
     )
+
+
+# ------------------------------------------------------------------ attach check
+# v1.4.4 — the file attach is verified from a small diagnostic the
+# page reports (JSON), not from a single input check: Facebook's
+# React can unmount the file input after reading the file, so "no
+# input with files" does NOT prove the file was not attached. The
+# diagnostic counts file inputs, whether any still holds files, and
+# whether a video preview element appeared (scoped to the composer
+# dialog when one is open). The video preview only counts once the
+# chooser was actually answered — a <video> already sitting on the
+# Page videos tab must never fake a success.
+
+def attach_diag_from_js(result) -> dict:
+    """Parse the ``_ATTACH_DIAG_JS`` result into a diagnostic dict.
+
+    Defensive: a missing/empty/malformed result becomes all-zeros
+    instead of raising — a failed poll must still produce a failure
+    message, never a crash.
+    """
+    diag = {"inputs": 0, "inputs_with_files": False, "video_count": 0, "in_dialog": False}
+    if not isinstance(result, str) or not result.strip():
+        return diag
+    try:
+        parsed = json.loads(result)
+    except Exception:
+        return diag
+    if not isinstance(parsed, dict):
+        return diag
+    try:
+        diag["inputs"] = int(parsed.get("inputs") or 0)
+    except (TypeError, ValueError):
+        pass
+    diag["inputs_with_files"] = bool(parsed.get("inputs_with_files"))
+    try:
+        diag["video_count"] = int(parsed.get("video_count") or 0)
+    except (TypeError, ValueError):
+        pass
+    diag["in_dialog"] = bool(parsed.get("in_dialog"))
+    return diag
+
+
+def attach_verified(diag: dict, chooser_calls: int) -> bool:
+    """Is the video file really attached, from the diagnostic?
+
+    True when a file input still holds the file, OR when the chooser
+    was answered AND a video preview appeared (the input may have
+    been unmounted after the file was read). A preview with zero
+    chooser calls proves nothing — it may be an old video on the
+    Page — so it never counts on its own.
+    """
+    if (diag or {}).get("inputs_with_files"):
+        return True
+    return chooser_calls > 0 and int((diag or {}).get("video_count") or 0) > 0
+
+
+def attach_failure_detail(diag: dict, chooser_calls: int, url: str) -> str:
+    """Diagnostic failure message for a failed attach.
+
+    Names whether the file chooser ever opened, how many file inputs
+    the page has, whether any holds a file, whether a video preview
+    appeared, and the page URL — the five facts that decide the next
+    fix, straight from app.log.
+    """
+    diag = diag or {}
+    if chooser_calls > 0:
+        chooser = f"file chooser answered {chooser_calls} time(s)"
+    else:
+        chooser = "file chooser never opened"
+    where = (url or "").strip() or "unknown page"
+    return (
+        "Video file was not attached — "
+        f"{chooser}; {int(diag.get('inputs') or 0)} file input(s) on page, "
+        f"{'one holds a file' if diag.get('inputs_with_files') else 'none holds a file'}, "
+        f"{int(diag.get('video_count') or 0)} video preview(s)"
+        + (" in the composer dialog" if diag.get("in_dialog") else "")
+        + f" (page: {where})"
+    )
+
+
+# Second file-trigger strategies (v1.4.4): the media button click
+# sometimes only opens a picker UI — the file input itself needs a
+# second click ("Add video" / "Upload video" / "Select video"), or
+# the input can be clicked directly. Tried only when the chooser
+# never opened at all.
+FILE_TRIGGER_STRATEGIES = (
+    "text-add-video",  # visible text: Add video / Upload video / ...
+    "input-click",  # click an <input type=file> directly
+)
 
 
 def extract_page_links(links: list[dict]) -> list[dict]:
@@ -325,9 +421,41 @@ _CLICK_FIRST_JS = """
 })(%s)
 """
 
-_FILE_ATTACHED_JS = """
-(() => [...document.querySelectorAll('input[type=file]')]
-  .some(i => i.files && i.files.length > 0))()
+_ATTACH_DIAG_JS = """
+(() => {
+  const inputs = [...document.querySelectorAll('input[type=file]')];
+  const withFiles = inputs.some(i => i.files && i.files.length > 0);
+  const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+  const scope = dialog || document;
+  return JSON.stringify({
+    inputs: inputs.length,
+    inputs_with_files: withFiles,
+    video_count: scope.querySelectorAll('video').length,
+    in_dialog: !!dialog
+  });
+})()
+"""
+
+_TRIGGER_FILE_INPUT_JS = """
+(() => {
+  const clickByText = (name, re) => {
+    try {
+      const els = document.querySelectorAll('[role="button"], a, button');
+      for (const el of els) {
+        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim();
+        if (label && re.test(label)) { el.click(); return name; }
+      }
+    } catch (e) {}
+    return '';
+  };
+  let m = clickByText('text-add-video', /add video|upload video|select video|add photos?\\/videos?/i);
+  if (m) return m;
+  try {
+    const inp = document.querySelector('input[type=file]');
+    if (inp) { inp.click(); return 'input-click'; }
+  } catch (e) {}
+  return '';
+})()
 """
 
 _ENCODE_READY_JS = """
@@ -397,16 +525,44 @@ if QT_AVAILABLE:
         part's path and the chooser returns it with no user interaction
         — this is what makes the upload fully automatic. Otherwise the
         chooser behaves normally (empty list -> user picks a file).
+
+        v1.4.4: the pending file is deliberately NOT consumed on the
+        first chooser call. Facebook's composer can trigger the
+        chooser twice (picker UI, then the real input), and the first
+        trigger can land on a page that is about to be replaced — a
+        one-shot answer loses the file and the upload dies with
+        "Video file was not attached". So every chooser call while an
+        upload is armed returns the file, and the browser clears it
+        only once the attach is verified (or the attempt fails).
+        ``chooser_calls`` counts how many times the chooser opened
+        (zero means the media-button click never reached a file
+        input at all), and ``chooser_hook`` — set by the browser —
+        is called with the chosen path so the report log shows the
+        chooser really ran.
         """
 
         def __init__(self, profile, parent=None):
             super().__init__(profile, parent)
             self.pending_file: str | None = None
+            self.chooser_calls: int = 0
+            self.last_chosen: str | None = None
+            self.chooser_hook = None
+
+        def clear_pending_file(self) -> None:
+            """Disarm the auto-answer (attach verified or attempt over)."""
+            self.pending_file = None
 
         def chooseFiles(self, mode, oldFiles, acceptedMimeTypes):  # noqa: N802
+            self.chooser_calls += 1
             if self.pending_file:
-                chosen, self.pending_file = [self.pending_file], None
-                return chosen
+                chosen = self.pending_file
+                self.last_chosen = chosen
+                if self.chooser_hook is not None:
+                    try:
+                        self.chooser_hook(chosen)
+                    except Exception:
+                        pass
+                return [chosen]
             return super().chooseFiles(mode, oldFiles, acceptedMimeTypes)
 
     class FacebookBrowser(QWidget):
@@ -430,6 +586,15 @@ if QT_AVAILABLE:
         scrape_interval_ms = 1500
         scrape_max_attempts = 7
 
+        # Attach wait (v1.4.4): a 10-minute 1080p part is a large
+        # file and Facebook can take a while to show the video
+        # preview after the file is picked. Total wait is ~90 s:
+        # a first wait, then — only when the chooser never opened —
+        # one second file trigger, then a second wait. Class
+        # attributes so tests can shrink them.
+        attach_first_wait_s = 15
+        attach_second_wait_s = 75
+
         def __init__(self, profile_dir: str | Path, parent=None):
             super().__init__(parent)
             self.profile_dir = Path(profile_dir)
@@ -445,6 +610,7 @@ if QT_AVAILABLE:
             )
             self.view = QWebEngineView(self)
             self.page = UploadPage(self.profile, self.view)
+            self.page.chooser_hook = self._on_chooser_called
             self.view.setPage(self.page)
             layout = QVBoxLayout(self)
             layout.setContentsMargins(0, 0, 0, 0)
@@ -606,6 +772,9 @@ if QT_AVAILABLE:
             """
             self._upload = {"page": page, "part": part}
             self._composer_page_tried = 0  # 0 = videos tab, 1 = Page home
+            self._attach_tried_trigger = False
+            self.page.chooser_calls = 0
+            self.page.last_chosen = None
             self.page.pending_file = part["file"]
             self.upload_step.emit("open_composer", f"Opening composer for Part {part['no']}")
             self.view.load(QUrl(composer_url(page["id"])))
@@ -662,18 +831,89 @@ if QT_AVAILABLE:
                 url = ""
             self._fail(composer_failure_detail(url))
 
-        def _on_composer_open(self) -> None:
-            self.upload_step.emit("choose_file", "Composer open — file attached via chooser")
-            self._poll_js(
-                _FILE_ATTACHED_JS,
-                lambda r: bool(r),
-                lambda _r: self._on_file_attached(),
-                lambda: self._fail("Video file was not attached"),
-                timeout_s=60,
+        def _on_chooser_called(self, path: str) -> None:
+            """Log proof the file chooser really ran (v1.4.4).
+
+            The old code logged "file attached via chooser" before
+            anything was verified — the owner then saw that line
+            followed by "Video file was not attached". This line is
+            emitted only when Chromium actually asks for the file.
+            """
+            self.upload_step.emit(
+                "choose_file", f"File chooser answered: {Path(path).name}"
             )
 
+        def _on_composer_open(self) -> None:
+            # Honest log: the composer is open and we are WAITING for
+            # the file to attach — nothing is attached yet. (The old
+            # line claimed "file attached via chooser" here, before
+            # any verification, which contradicted the failure that
+            # followed it.)
+            self.upload_step.emit(
+                "choose_file", "Composer open — waiting for file to attach"
+            )
+            self._poll_attach(timeout_s=self.attach_first_wait_s)
+
+        def _poll_attach(self, timeout_s: float) -> None:
+            """Poll the attach diagnostic until verified or timeout.
+
+            Verified = a file input still holds the file, OR the
+            chooser was answered and a video preview appeared (the
+            input may have been unmounted after the file was read).
+            """
+            self._poll_js(
+                _ATTACH_DIAG_JS,
+                lambda r: attach_verified(
+                    attach_diag_from_js(r), self.page.chooser_calls
+                ),
+                lambda _r: self._on_file_attached(),
+                lambda: self._attach_not_verified(),
+                timeout_s=timeout_s,
+            )
+
+        def _attach_not_verified(self) -> None:
+            if self.page.chooser_calls == 0 and not self._attach_tried_trigger:
+                # The media-button click never opened a file chooser
+                # — the composer wants a second click. Try one
+                # secondary file trigger, then keep waiting.
+                self._attach_tried_trigger = True
+                self._run_js(_TRIGGER_FILE_INPUT_JS, self._on_trigger_clicked)
+                return
+            self._fail_attach()
+
+        def _on_trigger_clicked(self, strategy) -> None:
+            if strategy:
+                self.upload_step.emit(
+                    "choose_file",
+                    f"No chooser opened — tried second file trigger ({strategy})",
+                )
+            else:
+                self.upload_step.emit(
+                    "choose_file",
+                    "No chooser opened and no second file trigger found — still waiting",
+                )
+            self._poll_attach(timeout_s=self.attach_second_wait_s)
+
+        def _fail_attach(self) -> None:
+            """Fail with a diagnostic, not a bare 'not attached'."""
+
+            def done(result):
+                diag = attach_diag_from_js(result)
+                try:
+                    url = self.view.url().toString()
+                except Exception:
+                    url = ""
+                self._fail(
+                    attach_failure_detail(diag, self.page.chooser_calls, url)
+                )
+
+            self._run_js(_ATTACH_DIAG_JS, done)
+
         def _on_file_attached(self) -> None:
-            self.upload_step.emit("wait_encode", "Waiting for Facebook to accept the video")
+            # Verified now: disarm the auto-answer so no later chooser
+            # in this session silently gets this part's file.
+            self.page.clear_pending_file()
+            self.upload_step.emit("choose_file", "Video file attached")
             self._poll_js(
                 _ENCODE_READY_JS,
                 lambda r: bool(r),
@@ -727,11 +967,18 @@ if QT_AVAILABLE:
 
         def _on_published(self) -> None:
             part = self._upload["part"]
+            self.page.clear_pending_file()
             self.upload_step.emit("publish", f"Part {part['no']} published/scheduled")
             self.upload_finished.emit(True, None)
             self._upload = None
 
         def _fail(self, error: str) -> None:
+            # Disarm the auto-answer: a later, unrelated chooser must
+            # never silently receive this part's file.
+            try:
+                self.page.clear_pending_file()
+            except Exception:
+                pass
             if self._upload:
                 self.upload_step.emit("failed", error)
             self.upload_finished.emit(False, error)
