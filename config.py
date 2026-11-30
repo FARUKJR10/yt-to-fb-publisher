@@ -21,7 +21,7 @@ from pathlib import Path
 
 APP_NAME = "YT to FB Publisher-Faruk"
 APP_SLUG = "yt-to-fb-publisher"
-VERSION = "1.4.6"
+VERSION = "1.4.7"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -202,6 +202,21 @@ DOWNLOAD_SOCKET_TIMEOUT_S = 30
 DOWNLOAD_RETRIES = 10
 DOWNLOAD_NO_PROGRESS_TIMEOUT_S = 600  # 10 minutes without progress -> fail
 DOWNLOAD_PROGRESS_LOG_EVERY_PCT = 5  # log one line per 5% (throttled)
+
+# Facebook upload wait (v1.4.7): the old worker wait was a FIXED 15
+# minutes for the browser to finish a part — an 11-minute 1080p part
+# is several hundred MB, and on a slow connection Facebook needs
+# longer than 15 minutes to accept + process it, so Parts 3 and 4 of
+# the owner's 13-part job both died with "upload timed out" while the
+# upload was still going. The wait is now stall-based instead: it
+# lasts up to UPLOAD_MAX_WAIT_S as long as the browser keeps
+# reporting steps (the encode heartbeat reports every 60 s), and
+# fails only when nothing has been heard for UPLOAD_STALL_S (a stuck
+# composer or a lost JS callback) or when the absolute cap is hit.
+UPLOAD_MAX_WAIT_S = 2 * 60 * 60  # 2 hours absolute cap per part
+UPLOAD_STALL_S = 20 * 60  # 20 minutes without a browser step -> stalled
+UPLOAD_WAIT_POLL_S = 30  # wait slice while watching for the result
+UPLOAD_ENCODE_WAIT_S = 900  # 15 min for Facebook's "video ready" state
 
 FACEBOOK_HOME_URL = "https://www.facebook.com/"
 FACEBOOK_PAGES_BOOKMARK_URL = "https://www.facebook.com/bookmarks/pages/"

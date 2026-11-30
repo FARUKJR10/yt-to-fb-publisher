@@ -52,7 +52,11 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from config import FACEBOOK_HOME_URL, FACEBOOK_PAGES_BOOKMARK_URL
+from config import (
+    FACEBOOK_HOME_URL,
+    FACEBOOK_PAGES_BOOKMARK_URL,
+    UPLOAD_ENCODE_WAIT_S,
+)
 
 # ------------------------------------------------------------------ pure helpers
 
@@ -459,8 +463,21 @@ _TRIGGER_FILE_INPUT_JS = """
 """
 
 _ENCODE_READY_JS = """
-(() => /video is ready|ready to publish|processing complete|upload complete/i
-  .test(document.body.innerText || ''))()
+(() => {
+  // English "ready" text (fast path when the UI is English).
+  const txt = document.body.innerText || '';
+  if (/video is ready|ready to publish|processing complete|upload complete/i.test(txt)) return true;
+  // Language-independent path: a video preview is present in the
+  // composer AND no upload progress is visible any more (no % text
+  // and no progress bar). The English text above never matches a
+  // Bengali/Hindi UI, so this is what detects "ready" there.
+  const scope = document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
+  const video = scope.querySelector('video');
+  if (!video) return false;
+  if (/\\d+\\s*%/.test(scope.innerText || '')) return false;
+  if (scope.querySelector('[role="progressbar"]')) return false;
+  return true;
+})()
 """
 
 _FILL_DETAILS_JS = """
@@ -729,23 +746,40 @@ if QT_AVAILABLE:
             """Run JS repeatedly until ``expect(result)`` or timeout.
 
             Sleeps between attempts via QTimer (no busy loop, ~zero CPU).
+
+            v1.4.7 — watchdog: if a JS callback is ever lost (page
+            reload, renderer stall while a big file uploads), the tick
+            chain stops silently and nothing ever calls on_ok/on_fail
+            — the worker then waited out its whole timeout with no
+            error at all. The watchdog guarantees on_fail runs at the
+            deadline even when no tick ever completes.
             """
             deadline = time.monotonic() + timeout_s
+            finished = {"done": False}
+
+            def watchdog():
+                if not finished["done"] and not self._shutdown:
+                    finished["done"] = True
+                    on_fail()
+
+            QTimer.singleShot(int(timeout_s * 1000) + 1000, watchdog)
 
             def tick():
                 if self._shutdown:
                     return
 
                 def done(result):
-                    if self._shutdown:
+                    if self._shutdown or finished["done"]:
                         return
                     try:
                         if expect(result):
+                            finished["done"] = True
                             on_ok(result)
                             return
                     except Exception:
                         pass
                     if time.monotonic() >= deadline:
+                        finished["done"] = True
                         on_fail()
                     else:
                         QTimer.singleShot(interval_ms, tick)
@@ -914,15 +948,36 @@ if QT_AVAILABLE:
             # in this session silently gets this part's file.
             self.page.clear_pending_file()
             self.upload_step.emit("choose_file", "Video file attached")
+            # v1.4.7 — heartbeat while Facebook uploads/processes the
+            # video: the worker's stall timer treats every step as
+            # proof the browser is alive, so a slow upload is never
+            # mistaken for a stuck composer.
+            self._encode_waiting = True
+            self._encode_wait_started = time.monotonic()
+            self._encode_heartbeat()
             self._poll_js(
                 _ENCODE_READY_JS,
                 lambda r: bool(r),
                 lambda _r: self._fill_details(),
                 lambda: self._fill_details(),  # proceed anyway; text may not appear
-                timeout_s=300,
+                timeout_s=UPLOAD_ENCODE_WAIT_S,
             )
 
+        def _encode_heartbeat(self) -> None:
+            """One heartbeat per minute while waiting for encode-ready."""
+            if not getattr(self, "_encode_waiting", False):
+                return
+            if self._upload is None or self._shutdown:
+                return
+            elapsed = int(time.monotonic() - self._encode_wait_started)
+            self.upload_step.emit(
+                "wait_encode",
+                f"Facebook still uploading/processing the video… {elapsed}s elapsed",
+            )
+            QTimer.singleShot(60_000, self._encode_heartbeat)
+
         def _fill_details(self) -> None:
+            self._encode_waiting = False
             part = self._upload["part"]
             title = f"{part['title']} {part['hashtags']}"
             js = _FILL_DETAILS_JS % (json.dumps(title), json.dumps(part["description"]))
@@ -975,6 +1030,7 @@ if QT_AVAILABLE:
         def _fail(self, error: str) -> None:
             # Disarm the auto-answer: a later, unrelated chooser must
             # never silently receive this part's file.
+            self._encode_waiting = False
             try:
                 self.page.clear_pending_file()
             except Exception:
