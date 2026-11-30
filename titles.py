@@ -28,11 +28,19 @@ def shorten_title(title: str, max_len: int = MAX_TITLE_LEN) -> str:
     return cut + "..."
 
 
-def build_part_title(base_title: str, part_no: int) -> str:
-    """``"<base> — Part N"`` — the per-part title for every part."""
+def build_part_title(base_title: str, part_no: int, hashtags: str = "") -> str:
+    """``"<base> — Part N #tag1 #tag2"`` — the per-part title for every part.
+
+    v1.4.10: the hashtags ride in the title itself (owner: "title
+    with hastag"), so the queue list and the posted video title both
+    show them — they used to be appended only when filling the
+    composer, so the title the owner saw had none.
+    """
     if part_no < 1:
         raise ValueError("part_no must be >= 1")
-    return f"{shorten_title(base_title)} — Part {part_no}"
+    title = f"{shorten_title(base_title)} — Part {part_no}"
+    tags = " ".join(hashtags.split())
+    return f"{title} {tags}" if tags else title
 
 
 def normalise_hashtag(tag: str) -> str:

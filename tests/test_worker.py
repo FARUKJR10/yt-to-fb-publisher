@@ -97,9 +97,9 @@ def test_full_pipeline_success(qapp, engine, tmp_path):
 
     slots = [datetime.fromisoformat(p.scheduled_at) for p in job.parts]
     assert (slots[1] - slots[0]).total_seconds() == 3600
-    # Titles carry Part N.
-    assert job.parts[0].title == "Mega Drama Episode — Part 1"
-    assert job.parts[7].title == "Mega Drama Episode — Part 8"
+    # Titles carry Part N and the hashtags (v1.4.10).
+    assert job.parts[0].title == "Mega Drama Episode — Part 1 #drama #episode"
+    assert job.parts[7].title == "Mega Drama Episode — Part 8 #drama #episode"
     # Cleanup: part files AND the original download are gone.
     assert not (tmp_path / "video.mp4").exists()
     for p in job.parts:

@@ -184,6 +184,20 @@ def attach_diag_from_js(result) -> dict:
     return diag
 
 
+def composer_title(part: dict) -> str:
+    """Title string filled into the composer's first field.
+
+    v1.4.10: parts created by v1.4.10 already carry the hashtags in
+    their title; older parts (already in state.json — e.g. the
+    owner's 13-part drama) do not, so append them once, never twice.
+    """
+    title = (part.get("title") or "").strip()
+    tags = " ".join((part.get("hashtags") or "").split())
+    if tags and tags not in title:
+        title = f"{title} {tags}".strip()
+    return title
+
+
 def attach_verified(diag: dict, chooser_calls: int) -> bool:
     """Is the video file really attached, from the diagnostic?
 
@@ -1025,7 +1039,7 @@ if QT_AVAILABLE:
         def _fill_details(self) -> None:
             self._encode_waiting = False
             part = self._upload["part"]
-            title = f"{part['title']} {part['hashtags']}"
+            title = composer_title(part)
             js = _FILL_DETAILS_JS % (json.dumps(title), json.dumps(part["description"]))
             self._run_js(js, lambda n: self._on_details_filled(n))
 
