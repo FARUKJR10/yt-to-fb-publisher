@@ -268,4 +268,4 @@ def test_upload_wait_constants_sane():
     assert config.UPLOAD_STALL_S == 20 * 60
     assert config.UPLOAD_ENCODE_WAIT_S == 900
     assert config.UPLOAD_STALL_S < config.UPLOAD_MAX_WAIT_S
-    assert config.VERSION == "1.4.9"
+    assert config.VERSION == "1.4.10"
