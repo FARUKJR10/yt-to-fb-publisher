@@ -189,11 +189,15 @@ def test_attach_diag_js_reports_all_fields():
 
 
 def test_attach_wait_is_about_ninety_seconds():
-    # 15 s first wait + one second trigger + 75 s second wait.
+    # v1.4.9 — 15 s first wait + up to 3 trigger rounds x 25 s each.
+    # Same ~90 s worst case as the old 15 + 75, but the file trigger
+    # gets three chances instead of one.
     assert FacebookBrowser.attach_first_wait_s == 15
-    assert FacebookBrowser.attach_second_wait_s == 75
+    assert FacebookBrowser.attach_round_wait_s == 25
+    assert FacebookBrowser.attach_max_rounds == 3
     assert (
-        FacebookBrowser.attach_first_wait_s + FacebookBrowser.attach_second_wait_s
+        FacebookBrowser.attach_first_wait_s
+        + FacebookBrowser.attach_max_rounds * FacebookBrowser.attach_round_wait_s
         == 90
     )
 

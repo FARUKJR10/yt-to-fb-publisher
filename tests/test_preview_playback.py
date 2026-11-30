@@ -143,8 +143,8 @@ def test_format_time(seconds, expected):
     assert format_time(seconds) == expected
 
 
-def test_version_is_1_4_8():
-    assert config.VERSION == "1.4.8"
+def test_version_is_1_4_9():
+    assert config.VERSION == "1.4.9"
 
 
 # ------------------------------------------------------------------ pane states
