@@ -21,7 +21,7 @@ from pathlib import Path
 
 APP_NAME = "YT to FB Publisher-Faruk"
 APP_SLUG = "yt-to-fb-publisher"
-VERSION = "1.4.7"
+VERSION = "1.4.8"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -216,6 +216,7 @@ DOWNLOAD_PROGRESS_LOG_EVERY_PCT = 5  # log one line per 5% (throttled)
 UPLOAD_MAX_WAIT_S = 2 * 60 * 60  # 2 hours absolute cap per part
 UPLOAD_STALL_S = 20 * 60  # 20 minutes without a browser step -> stalled
 UPLOAD_WAIT_POLL_S = 30  # wait slice while watching for the result
+SLOT_WAIT_POLL_S = 30  # slot wait re-read slice (Upload Now wakes it)
 UPLOAD_ENCODE_WAIT_S = 900  # 15 min for Facebook's "video ready" state
 
 FACEBOOK_HOME_URL = "https://www.facebook.com/"

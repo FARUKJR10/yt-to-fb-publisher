@@ -763,6 +763,14 @@ class MainWindow(QMainWindow):
         sched_all.setObjectName("schedall")
         sched_all.clicked.connect(self._on_schedule_all)
         lay.addWidget(sched_all)
+        # ⏱ UPLOAD NOW (v1.4.8): every ready part uploads serially,
+        # one after another, RIGHT NOW — no 1-hour gaps. The owner
+        # asked for this after Parts 1 & 2 sat waiting for their
+        # 07:00/08:00 slots.
+        upload_now = QPushButton("⏱   UPLOAD NOW — ALL PARTS, ONE AFTER ANOTHER")
+        upload_now.setObjectName("uploadnow")
+        upload_now.clicked.connect(self._on_upload_now)
+        lay.addWidget(upload_now)
         # ↻ REFRESH (v1.4.6): reboot the whole app when the work
         # process hangs — the owner presses this instead of
         # restarting by hand. Facebook stays logged in (the profile
@@ -1176,6 +1184,52 @@ class MainWindow(QMainWindow):
                     "No ready parts to schedule — cut some parts first."
                 )
             return
+        self._rebuild_queue()
+        self._refresh_statusbar()
+
+    def _on_upload_now(self):
+        """⏱ UPLOAD NOW (v1.4.8): every ready part uploads serially,
+        one after another, RIGHT NOW — no 1-hour gaps.
+
+        The owner asked for this after Parts 1 & 2 sat waiting for
+        their 07:00/08:00 slots: pressing this moves every ready
+        part's slot to now (a past slot means "upload immediately")
+        and the engine — strictly sequential, one part at a time —
+        uploads them in order. Parts already uploaded are never
+        touched; failed parts with an attempt left retry now.
+        """
+        if not self.state.selected_page:
+            QMessageBox.information(
+                self, APP_NAME,
+                "Pick your Facebook Page first — the Facebook window will open.\n"
+                "Log in once, click 'List my Pages', and select one Page.",
+            )
+            self._open_browser()
+            return
+        log_event("upload-now clicked")
+        self.engine.set_page(self.state.selected_page)
+        # A job restored earlier without a Page (restore skips those)
+        # may still be sitting in state — pick it up before uploading.
+        self.engine.restore_failed_jobs()
+        moved = self.engine.upload_now_ready()
+        if not moved:
+            ready = any(
+                p.status in ("cut", "failed")
+                for job in self.engine.jobs
+                for p in job.parts
+            )
+            if ready:
+                self.report_box.append(
+                    "Nothing to upload now — ready parts are already uploading."
+                )
+            else:
+                self.report_box.append(
+                    "No ready parts to upload — cut some parts first."
+                )
+            return
+        self.report_box.append(
+            f"Upload Now: {len(moved)} part(s) uploading one after another, right now."
+        )
         self._rebuild_queue()
         self._refresh_statusbar()
 
