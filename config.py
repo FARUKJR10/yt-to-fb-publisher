@@ -21,7 +21,7 @@ from pathlib import Path
 
 APP_NAME = "YT to FB Publisher-Faruk"
 APP_SLUG = "yt-to-fb-publisher"
-VERSION = "1.4.9"
+VERSION = "1.4.10"
 
 IS_WINDOWS = sys.platform == "win32"
 

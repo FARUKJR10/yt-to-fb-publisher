@@ -145,7 +145,7 @@ def build_parts_for_job(job: Job, short_title: str, description: str, hashtags: 
                 no=no,
                 start_s=s,
                 end_s=e,
-                title=build_part_title(short_title, no),
+                title=build_part_title(short_title, no, hashtags),
                 description=build_description(short_title, hashtags, no, total),
                 hashtags=hashtags,
                 scheduled_at=slots[i].isoformat(timespec="seconds"),
