@@ -209,8 +209,8 @@ def _make_job(job_id, url=URL, status="queued", parts=None):
 # ------------------------------------------------------------------ version
 
 
-def test_version_is_1_4_7():
-    assert VERSION == "1.4.7"
+def test_version_is_1_4_8():
+    assert VERSION == "1.4.8"
     assert DOWNLOAD_NO_PROGRESS_TIMEOUT_S == 600
     assert DOWNLOAD_SOCKET_TIMEOUT_S == 30
     assert DOWNLOAD_RETRIES == 10

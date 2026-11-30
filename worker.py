@@ -26,6 +26,7 @@ from config import (
     DOWNLOADS_DIR,
     PARTS_DIR,
     SCHEDULE_GAP_HOURS,
+    SLOT_WAIT_POLL_S,
     UPLOAD_MAX_WAIT_S,
     UPLOAD_STALL_S,
     UPLOAD_WAIT_POLL_S,
@@ -826,6 +827,73 @@ if QT_AVAILABLE:
                 self._ensure_running()
             return scheduled
 
+        def upload_now_ready(self, now: datetime | None = None) -> list[tuple[str, int, datetime]]:
+            """Upload every ready part NOW, serially, one after another.
+
+            v1.4.8 — the owner's "Upload Now" button: he wants all
+            parts to go up one after another immediately, with NO
+            1-hour gaps between them. Every part that can upload gets
+            its slot moved to ``now`` (a slot in the past means
+            "upload immediately" — the engine processes parts
+            strictly in order, one at a time, so the parts still go
+            up serially, Part 1 then Part 2, never in parallel).
+
+            Eligible: parts in "cut" status with the cut file on
+            disk, and parts in "failed" status with the file on disk
+            and attempts left (same MAX_UPLOAD_ATTEMPTS bound as the
+            v1.4.3 retry — a part that already used both attempts is
+            NOT re-queued). Unlike Schedule All, future slots are
+            MOVED to now — that is the whole point of the button.
+            Parts not cut yet ("pending"/"cutting") also get their
+            slot moved to now, so when the cut finishes the upload
+            starts at once instead of waiting for the old slot.
+            Parts already "scheduled" (confirmed uploads) are never
+            touched, and a part currently "uploading" keeps its
+            in-flight attempt. Jobs that were "done_with_errors"
+            are re-queued so the engine picks the parts up.
+            Returns the moved list of (job_id, part_no, slot) —
+            empty when nothing needed moving.
+            """
+            now = now or datetime.now()
+            moved: list[tuple[str, int, datetime]] = []
+            requeued = False
+            for job in self.jobs:
+                job_moved = 0
+                for p in job.parts:
+                    if p.status == "scheduled":
+                        continue  # confirmed upload — never re-upload
+                    if p.status == "uploading":
+                        continue  # in-flight attempt — leave it alone
+                    if p.status == "failed":
+                        if p.attempts >= MAX_UPLOAD_ATTEMPTS:
+                            continue  # both attempts used — never again
+                        if not p.file or not Path(p.file).exists():
+                            continue  # nothing to upload
+                        p.status = "cut"
+                        p.error = None
+                    elif p.status == "cut":
+                        if not p.file or not Path(p.file).exists():
+                            continue  # file gone — cannot upload
+                    elif p.status in ("pending", "cutting"):
+                        pass  # not cut yet — move the slot so it uploads at once when cut
+                    else:
+                        continue
+                    p.scheduled_at = now.isoformat(timespec="seconds")
+                    moved.append((job.id, p.no, now))
+                    job_moved += 1
+                if job_moved:
+                    self._log(
+                        job, None, "upload-now",
+                        f"Upload Now: {job_moved} part(s) uploading serially from now — no 1-hour gaps",
+                    )
+                    if job.status == "done_with_errors":
+                        job.status = "queued"
+                        requeued = True
+                    self._save(job)
+            if requeued:
+                self._ensure_running()
+            return moved
+
         def restore_failed_jobs(self) -> list[str]:
             """Re-queue persisted jobs with failed parts (app-start retry).
 
@@ -894,11 +962,19 @@ if QT_AVAILABLE:
             return restored
 
         def _wait_until_slot(self, part: Part) -> None:
-            """Sleep until the part's slot time (~zero CPU while waiting)."""
-            try:
-                slot = datetime.fromisoformat(part.scheduled_at)
-            except ValueError:
-                return
-            seconds = (slot - datetime.now()).total_seconds()
-            if seconds > 0:
-                self._stop.wait(timeout=seconds)
+            """Sleep until the part's slot time (~zero CPU while waiting).
+
+            v1.4.8 — re-reads the slot every SLOT_WAIT_POLL_S so an
+            Upload Now press (which moves the slot to now) wakes the
+            wait early instead of sleeping until the old slot.
+            """
+            while True:
+                try:
+                    slot = datetime.fromisoformat(part.scheduled_at)
+                except ValueError:
+                    return
+                seconds = (slot - datetime.now()).total_seconds()
+                if seconds <= 0:
+                    return
+                if self._stop.wait(timeout=min(seconds, SLOT_WAIT_POLL_S)):
+                    return
