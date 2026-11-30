@@ -120,8 +120,8 @@ def _make_job(tmp_path, job_id, parts_spec, status="done_with_errors"):
 # ------------------------------------------------------------------ version
 
 
-def test_version_is_1_4_8():
-    assert VERSION == "1.4.8"
+def test_version_is_1_4_9():
+    assert VERSION == "1.4.9"
     assert config.SLOT_WAIT_POLL_S == 30
 
 

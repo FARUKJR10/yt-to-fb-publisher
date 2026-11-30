@@ -155,8 +155,8 @@ def wait_until(predicate, timeout=30):
 # ------------------------------------------------------------------ version
 
 
-def test_version_is_1_4_8():
-    assert VERSION == "1.4.8"
+def test_version_is_1_4_9():
+    assert VERSION == "1.4.9"
 
 
 # ------------------------------------------------------------------ scheduling

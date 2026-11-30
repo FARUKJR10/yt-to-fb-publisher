@@ -229,6 +229,7 @@ def attach_failure_detail(diag: dict, chooser_calls: int, url: str) -> str:
 # never opened at all.
 FILE_TRIGGER_STRATEGIES = (
     "text-add-video",  # visible text: Add video / Upload video / ...
+    "label-click",  # click the <label> for a hidden file input
     "input-click",  # click an <input type=file> directly
 )
 
@@ -336,10 +337,26 @@ COMPOSER_OPEN_STRATEGIES = (
 
 _FIND_MEDIA_BUTTON_JS = """
 (() => {
+  const isButtonLike = (el) => {
+    if (!el) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'LABEL') return true;
+    if ((el.getAttribute('role') || '') === 'button') return true;
+    return false;
+  };
   const clickFirst = (name, sel) => {
     try {
       const el = document.querySelector(sel);
       if (el) { el.click(); return name; }
+    } catch (e) {}
+    return '';
+  };
+  const clickFirstButtonLike = (name, sel) => {
+    try {
+      const els = document.querySelectorAll(sel);
+      for (const el of els) {
+        if (isButtonLike(el)) { el.click(); return name; }
+      }
     } catch (e) {}
     return '';
   };
@@ -353,11 +370,18 @@ _FIND_MEDIA_BUTTON_JS = """
     } catch (e) {}
     return '';
   };
-  let m = clickFirst('testid-composer', '[data-testid*="composer" i]');
-  if (m) return m;
-  m = clickFirst('aria-label-media', %s);
+  // v1.4.9 — media-specific selectors FIRST. The generic composer
+  // testid used to be tried first and matched a container div: the
+  // click "succeeded" (a strategy name came back) without opening
+  // any file chooser, so Parts 1 & 2 of the owner's drama failed
+  // with "file chooser never opened" while the composer sat open.
+  // The generic testid is now LAST and only a button-like element
+  // counts — a div never does.
+  let m = clickFirst('aria-label-media', %s);
   if (m) return m;
   m = clickByText('text-media', /photo\\/video|add photos?\\/videos?|add video|create a video/i);
+  if (m) return m;
+  m = clickFirstButtonLike('testid-composer', '[data-testid*="composer" i]');
   if (m) return m;
   return '';
 })()
@@ -455,8 +479,20 @@ _TRIGGER_FILE_INPUT_JS = """
   let m = clickByText('text-add-video', /add video|upload video|select video|add photos?\\/videos?/i);
   if (m) return m;
   try {
+    // v1.4.9 — click the <label> for the file input BEFORE the input
+    // itself: clicking a label opens the chooser even when the input
+    // is hidden (Facebook hides the real input), while a programmatic
+    // click on a display:none input is a no-op.
     const inp = document.querySelector('input[type=file]');
-    if (inp) { inp.click(); return 'input-click'; }
+    if (inp) {
+      if (inp.id) {
+        const lab = document.querySelector('label[for="' + inp.id + '"]');
+        if (lab) { lab.click(); return 'label-click'; }
+      }
+      const parentLabel = inp.closest('label');
+      if (parentLabel) { parentLabel.click(); return 'label-click'; }
+      inp.click(); return 'input-click';
+    }
   } catch (e) {}
   return '';
 })()
@@ -603,14 +639,15 @@ if QT_AVAILABLE:
         scrape_interval_ms = 1500
         scrape_max_attempts = 7
 
-        # Attach wait (v1.4.4): a 10-minute 1080p part is a large
-        # file and Facebook can take a while to show the video
-        # preview after the file is picked. Total wait is ~90 s:
+        # Attach wait (v1.4.4, rounds v1.4.9): a 10-minute 1080p part
+        # is a large file and Facebook can take a while to show the
+        # video preview after the file is picked. Total wait is ~90 s:
         # a first wait, then — only when the chooser never opened —
-        # one second file trigger, then a second wait. Class
-        # attributes so tests can shrink them.
+        # up to attach_max_rounds file-trigger rounds, each followed
+        # by a round wait. Class attributes so tests can shrink them.
         attach_first_wait_s = 15
-        attach_second_wait_s = 75
+        attach_round_wait_s = 25
+        attach_max_rounds = 3
 
         def __init__(self, profile_dir: str | Path, parent=None):
             super().__init__(parent)
@@ -806,7 +843,7 @@ if QT_AVAILABLE:
             """
             self._upload = {"page": page, "part": part}
             self._composer_page_tried = 0  # 0 = videos tab, 1 = Page home
-            self._attach_tried_trigger = False
+            self._attach_rounds = 0  # v1.4.9: file-trigger rounds used
             self.page.chooser_calls = 0
             self.page.last_chosen = None
             self.page.pending_file = part["file"]
@@ -906,11 +943,20 @@ if QT_AVAILABLE:
             )
 
         def _attach_not_verified(self) -> None:
-            if self.page.chooser_calls == 0 and not self._attach_tried_trigger:
-                # The media-button click never opened a file chooser
-                # — the composer wants a second click. Try one
-                # secondary file trigger, then keep waiting.
-                self._attach_tried_trigger = True
+            if self.page.chooser_calls == 0 and self._attach_rounds < self.attach_max_rounds:
+                # The media-button click never opened a file chooser —
+                # try a secondary file trigger again (up to
+                # attach_max_rounds rounds). Parts 1 & 2 of the
+                # owner's drama failed here once each and then Part 3
+                # attached fine: the click is flaky, so retry it
+                # inside this attempt instead of burning the part's
+                # upload attempt on one unlucky click.
+                self._attach_rounds += 1
+                self.upload_step.emit(
+                    "choose_file",
+                    f"No chooser opened — retrying file trigger "
+                    f"(round {self._attach_rounds}/{self.attach_max_rounds})",
+                )
                 self._run_js(_TRIGGER_FILE_INPUT_JS, self._on_trigger_clicked)
                 return
             self._fail_attach()
@@ -926,7 +972,7 @@ if QT_AVAILABLE:
                     "choose_file",
                     "No chooser opened and no second file trigger found — still waiting",
                 )
-            self._poll_attach(timeout_s=self.attach_second_wait_s)
+            self._poll_attach(timeout_s=self.attach_round_wait_s)
 
         def _fail_attach(self) -> None:
             """Fail with a diagnostic, not a bare 'not attached'."""
