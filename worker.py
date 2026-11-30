@@ -16,12 +16,20 @@ engine hands the upload to it via a signal and waits for the result.
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from config import DOWNLOADS_DIR, PARTS_DIR, SCHEDULE_GAP_HOURS
+from config import (
+    DOWNLOADS_DIR,
+    PARTS_DIR,
+    SCHEDULE_GAP_HOURS,
+    UPLOAD_MAX_WAIT_S,
+    UPLOAD_STALL_S,
+    UPLOAD_WAIT_POLL_S,
+)
 from cleanup import delete_files, plan_cleanup
 from crashlog import log_event
 from downloader import download_video, normalize_video_url
@@ -252,6 +260,11 @@ if QT_AVAILABLE:
             self._stop = threading.Event()
             self._upload_event = threading.Event()
             self._upload_result: tuple[bool, str | None] = (False, "no result")
+            # v1.4.7 — stall-based upload wait: monotonic time of the
+            # last browser step for the part now uploading (any step,
+            # including the encode heartbeat, proves the browser is
+            # alive). None until the first step of an attempt arrives.
+            self._last_upload_step_at: float | None = None
             self._selected_page: dict | None = None
             self._uploading_job: Job | None = None
             self._uploading_part_no: int | None = None
@@ -365,7 +378,13 @@ if QT_AVAILABLE:
             Maps the real composer step to a % for the part currently
             uploading — step-based, never faked: the % only moves when
             Facebook's composer actually reaches the next step.
+
+            v1.4.7: EVERY step (including the encode heartbeat, which
+            has no % of its own) refreshes the stall timer — a step
+            is proof the browser is alive, even while it waits.
             """
+            # Proof of life first, before the %-mapping early return.
+            self._last_upload_step_at = time.monotonic()
             job = self._uploading_job
             part_no = self._uploading_part_no
             if job is None or part_no is None:
@@ -374,6 +393,36 @@ if QT_AVAILABLE:
             if pct is None:
                 return
             self._emit_progress(job, part_no, "upload", pct)
+
+        def _wait_for_upload_result(self) -> tuple[bool, str | None]:
+            """Stall-based wait for the browser's upload result (v1.4.7).
+
+            The old fixed 15-minute wait killed big uploads on slow
+            connections: an 11-minute 1080p part can take longer than
+            15 minutes for Facebook to accept + process, and the owner
+            saw two parts die with "upload timed out" while the upload
+            was still going. Now the wait lasts up to UPLOAD_MAX_WAIT_S
+            as long as the browser keeps reporting steps, and fails
+            only when nothing has been heard for UPLOAD_STALL_S (a
+            stuck composer or a lost JS callback) or when the absolute
+            cap is hit. Sleeps in short slices (~zero CPU while idle).
+            """
+            started = time.monotonic()
+            while True:
+                if self._upload_event.wait(timeout=UPLOAD_WAIT_POLL_S):
+                    return self._upload_result
+                if self._stop.is_set():
+                    return (False, "stopped")
+                now = time.monotonic()
+                last = self._last_upload_step_at or started
+                if now - last >= UPLOAD_STALL_S:
+                    return (
+                        False,
+                        f"upload stalled — no progress for "
+                        f"{UPLOAD_STALL_S // 60} min",
+                    )
+                if now - started >= UPLOAD_MAX_WAIT_S:
+                    return (False, "upload timed out")
 
         # ------------------------------------------------------------ internals
         def _ensure_running(self) -> None:
@@ -606,10 +655,12 @@ if QT_AVAILABLE:
             self.part_changed.emit(job.id, part.no)
             self._emit_progress(job, part.no, "upload", 0)
             self._upload_event.clear()
+            self._last_upload_step_at = time.monotonic()
             self.request_upload.emit(self._selected_page, part.to_dict())
             # Wait for the browser (GUI thread) to finish this part.
-            finished = self._upload_event.wait(timeout=15 * 60)
-            ok, result = self._upload_result if finished else (False, "upload timed out")
+            # v1.4.7 — stall-based, not the old fixed 15-minute wall
+            # that killed big uploads on slow connections.
+            ok, result = self._wait_for_upload_result()
             self._uploading_job = None
             self._uploading_part_no = None
             if ok:
