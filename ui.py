@@ -1512,12 +1512,38 @@ class MainWindow(QMainWindow):
 
     @Slot(object, object)
     def _on_request_upload(self, page, part):
-        browser = self._ensure_browser()
-        browser.browser.upload_part(page, part)
+        try:
+            browser = self._ensure_browser()
+            browser.browser.upload_part(page, part)
+        except Exception as exc:  # noqa: BLE001 — a crash here must not
+            # silently stall the worker for 20 minutes (v1.4.12): report
+            # the failure to the engine at once so the part fails fast
+            # with an honest error instead.
+            log_event(f"upload request failed: {exc}")
+            self.engine.deliver_upload_result(False, f"upload could not start: {exc}")
 
     # ------------------------------------------------------------ browser / dialogs
     def _ensure_browser(self):
-        if self._browser_window is None:
+        bw = self._browser_window
+        if bw is not None:
+            browser = getattr(bw, "browser", None)
+            # v1.4.13: the Facebook window can be closed while uploads
+            # run — its closeEvent shuts the WebEngine view/page down
+            # (FacebookBrowser.shutdown sets view/page to None). The old
+            # code kept the dead window, so every upload_part crashed on
+            # self.page == None before emitting any step and the worker
+            # reported each crash as a 20-minute "upload stalled"
+            # (owner's log 2026-12-01: Parts 1, 2, 3, one crash each).
+            # Recreate a fresh browser instead; the Facebook session
+            # lives in the persistent profile dir, so the login survives.
+            if browser is None or getattr(browser, "_shutdown", False):
+                try:
+                    bw.deleteLater()
+                except Exception:
+                    pass
+                bw = None
+                self._browser_window = None
+        if bw is None:
             self._browser_window = BrowserWindow(self.state, self._on_pages_found, self)
             self.engine.set_page(self.state.selected_page)
             self._browser_window.browser.upload_finished.connect(

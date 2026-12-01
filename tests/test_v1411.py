@@ -58,7 +58,7 @@ FUTURE = datetime(2026, 12, 1, 19, 0)
 
 
 def test_version_is_1_4_12():
-    assert VERSION == "1.4.12"
+    assert VERSION == "1.4.13"
     assert FacebookBrowser.attach_fetch_wait_s == 120
 
 
