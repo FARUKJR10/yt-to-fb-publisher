@@ -24,7 +24,7 @@ from ui import MainWindow
 
 
 def test_version_is_1_4_13():
-    assert config.VERSION == "1.4.15"
+    assert config.VERSION == "1.4.16"
 
 
 @pytest.fixture()

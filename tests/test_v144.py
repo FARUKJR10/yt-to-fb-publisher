@@ -27,10 +27,15 @@ explain it:
    a picker UI (a second "Add video" click is needed), nothing
    ever clicked it — the 60 s poll just timed out with zero
    diagnostics. Now the attach is verified from a diagnostic
-   (inputs / files held / video preview), a second file trigger
-   is tried when the chooser never opened, the wait is ~90 s, and
-   a failure names the chooser state, the input count, the preview
-   state and the page URL.
+   (inputs / files held / video preview), and a failure names the
+   chooser state, the input count, the preview state and the page URL.
+
+   v1.4.16 — the trigger rounds are GONE: programmatic clicks can
+   never open the chooser (proven 2026-12-01), so the old 3 rounds
+   x ~25 s only burned ~2 min per part. A failed attach now fails
+   fast — one server restart + one fetch retry when the loopback
+   server was down, otherwise at once — with the fetch error named
+   in the failure detail.
 
 Pure tests for the helpers (no browser) + UploadPage chooser tests
 with a real offscreen WebEngine page (no network, no dialog shown —
@@ -43,12 +48,10 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from uploader import (
-    FILE_TRIGGER_STRATEGIES,
     FacebookBrowser,
     QWebEnginePage,
     UploadPage,
     _ATTACH_DIAG_JS,
-    _TRIGGER_FILE_INPUT_JS,
     attach_diag_from_js,
     attach_failure_detail,
     attach_verified,
@@ -163,43 +166,51 @@ def test_attach_failure_detail_names_preview_and_dialog():
     assert "unknown page" in detail
 
 
-# ------------------------------------------------------------------ trigger JS
+def test_attach_failure_detail_names_fetch_error():
+    # v1.4.16 — when the direct attach itself failed, the cause is
+    # named in the detail so the log says WHY, not just THAT.
+    detail = attach_failure_detail(
+        {"inputs": 5, "inputs_with_files": False, "video_count": 0},
+        0,
+        "https://www.facebook.com/profile.php?id=61596854948571",
+        fetch_error="Failed to fetch",
+    )
+    assert "Video file was not attached" in detail
+    assert "direct attach failed (Failed to fetch)" in detail
+    assert "file chooser never opened" in detail
 
 
-def test_file_trigger_strategies_order():
-    assert FILE_TRIGGER_STRATEGIES[0] == "text-add-video"
-    assert FILE_TRIGGER_STRATEGIES[-1] == "input-click"
+def test_attach_failure_detail_without_fetch_error_unchanged():
+    # No fetch error given — the old message shape is untouched.
+    detail = attach_failure_detail(
+        {"inputs": 5, "inputs_with_files": False, "video_count": 0},
+        0,
+        "https://www.facebook.com/profile.php?id=61596854948571",
+    )
+    assert "direct attach failed" not in detail
 
 
-def test_trigger_js_contains_every_strategy():
-    for name in FILE_TRIGGER_STRATEGIES:
-        assert f"'{name}'" in _TRIGGER_FILE_INPUT_JS
-    assert "add video" in _TRIGGER_FILE_INPUT_JS.lower()
-    assert "upload video" in _TRIGGER_FILE_INPUT_JS.lower()
-    assert "select video" in _TRIGGER_FILE_INPUT_JS.lower()
-    assert "input[type=file]" in _TRIGGER_FILE_INPUT_JS
-    assert "inp.click()" in _TRIGGER_FILE_INPUT_JS
-
-
-def test_attach_diag_js_reports_all_fields():
+# ------------------------------------------------------------------ no chooser rounds
     for field in ("inputs", "inputs_with_files", "video_count", "in_dialog"):
         assert field in _ATTACH_DIAG_JS
     assert 'input[type=file]' in _ATTACH_DIAG_JS
     assert 'role="dialog"' in _ATTACH_DIAG_JS
 
 
-def test_attach_wait_is_about_ninety_seconds():
-    # v1.4.9 — 15 s first wait + up to 3 trigger rounds x 25 s each.
-    # Same ~90 s worst case as the old 15 + 75, but the file trigger
-    # gets three chances instead of one.
-    assert FacebookBrowser.attach_first_wait_s == 15
-    assert FacebookBrowser.attach_round_wait_s == 25
-    assert FacebookBrowser.attach_max_rounds == 3
-    assert (
-        FacebookBrowser.attach_first_wait_s
-        + FacebookBrowser.attach_max_rounds * FacebookBrowser.attach_round_wait_s
-        == 90
-    )
+def test_chooser_rounds_are_gone():
+    # v1.4.16 — the futile trigger rounds are removed entirely:
+    # no round constants, no trigger JS, no round counter. A
+    # failed attach fails fast instead of burning ~90 s of
+    # programmatic clicks that can never open the chooser.
+    assert not hasattr(FacebookBrowser, "attach_first_wait_s")
+    assert not hasattr(FacebookBrowser, "attach_round_wait_s")
+    assert not hasattr(FacebookBrowser, "attach_max_rounds")
+    import uploader
+
+    assert not hasattr(uploader, "_TRIGGER_FILE_INPUT_JS")
+    assert not hasattr(uploader, "FILE_TRIGGER_STRATEGIES")
+    # The direct-attach fetch wait is the only attach wait left.
+    assert FacebookBrowser.attach_fetch_wait_s == 120
 
 
 # ------------------------------------------------------------------ UploadPage chooser

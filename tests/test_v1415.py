@@ -26,7 +26,7 @@ from worker import Job, JobEngine, Part
 
 
 def test_version_is_1_4_15():
-    assert config.VERSION == "1.4.15"
+    assert config.VERSION == "1.4.16"
 
 
 def test_playlist_title_for_job():

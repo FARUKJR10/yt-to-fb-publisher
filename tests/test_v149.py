@@ -7,20 +7,22 @@ attached — file chooser never opened" while the composer dialog sat
 open with 4 file inputs and no video preview — and then Part 3
 attached fine and started uploading. Same code, same session:
 the media-button click is flaky, and one unlucky click used to
-burn the part's whole upload attempt. Three fixes:
+burn the part's whole upload attempt. Fixes in v1.4.9:
 
 1. _FIND_MEDIA_BUTTON_JS tries the media-specific selectors FIRST
    and the generic `[data-testid*="composer"]` match LAST — and only
    a button-like element counts for it. The generic testid used to
    match a container div: the click "succeeded" (a strategy name
    came back) without opening any file chooser.
-2. The attach failure now retries the file trigger up to
-   attach_max_rounds (3) times inside the same attempt instead of
-   once — same ~90 s worst case (15 + 3x25) as the old 15 + 75.
-3. The second trigger clicks the <label> for a hidden file input
-   before the input itself: a label click opens the chooser even
-   when the input is hidden, while a programmatic click on a
-   display:none input is a no-op.
+
+v1.4.16 — the other two v1.4.9 fixes are REVERTED, because the
+trigger rounds they built on can never work: Chromium refuses the
+file chooser from programmatic JS clicks, so 3 rounds x ~25 s of
+trigger clicks burned ~2 min per part for nothing (owner's log
+2026-12-01 21:41-21:45: fetch failed in 1 s, then 3 futile rounds).
+A failed attach now fails FAST — one server restart + one fetch
+retry when the loopback server was down, otherwise at once — with
+the fetch error named in the failure detail.
 """
 
 from types import SimpleNamespace
@@ -29,8 +31,6 @@ import config
 from config import VERSION
 from uploader import (
     _FIND_MEDIA_BUTTON_JS,
-    _TRIGGER_FILE_INPUT_JS,
-    FILE_TRIGGER_STRATEGIES,
     FacebookBrowser,
 )
 
@@ -38,8 +38,8 @@ from uploader import (
 # ------------------------------------------------------------------ version
 
 
-def test_version_is_1_4_12():
-    assert VERSION == "1.4.15"
+def test_version_is_1_4_16():
+    assert VERSION == "1.4.16"
     assert config.SLOT_WAIT_POLL_S == 30
 
 
@@ -62,28 +62,7 @@ def test_media_button_js_never_clicks_a_plain_div():
     assert "tag === 'BUTTON'" in js
 
 
-# ------------------------------------------------------------------ trigger JS
-
-
-def test_trigger_js_clicks_label_before_input():
-    js = _TRIGGER_FILE_INPUT_JS
-    assert "label-click" in js
-    assert "input-click" in js
-    # The label path comes first — a hidden input click is a no-op.
-    assert js.index("label-click") < js.index("input-click")
-    assert "closest('label')" in js
-    assert "label[for=" in js
-
-
-def test_trigger_strategies_include_label_click():
-    assert FILE_TRIGGER_STRATEGIES == (
-        "text-add-video",
-        "label-click",
-        "input-click",
-    )
-
-
-# ------------------------------------------------------------------ retry rounds
+# ------------------------------------------------------------------ fail fast (v1.4.16)
 
 
 def _stub_browser():
@@ -91,61 +70,102 @@ def _stub_browser():
     browser = FacebookBrowser.__new__(FacebookBrowser)
     browser.page = SimpleNamespace(chooser_calls=0)
     browser.upload_step = SimpleNamespace(emit=lambda *a: None)
-    browser._attach_rounds = 0
-    browser._run_js_calls = []
-    browser._poll_attach_calls = []
+    browser._fetch_retried = False
+    browser._file_server = object()  # server up
     browser._fail_attach_calls = []
+    browser._restart_calls = []
+    browser._try_fetch_calls = []
 
-    def run_js(code, cb):
-        browser._run_js_calls.append(code)
-        cb("")  # no strategy matched — trigger found nothing
+    def fail_attach(fetch_error=None):
+        browser._fail_attach_calls.append(fetch_error)
 
-    browser._run_js = run_js
-    browser._poll_attach = lambda timeout_s: browser._poll_attach_calls.append(timeout_s)
-    browser._fail_attach = lambda: browser._fail_attach_calls.append(True)
+    browser._fail_attach = fail_attach
+    browser._restart_file_server = lambda: (
+        browser._restart_calls.append(True) or True
+    )
+    # _try_fetch_attach is deliberately NOT stubbed here: the
+    # fail-fast test below drives the real method.
     return browser
 
 
-def test_attach_retries_trigger_three_rounds_then_fails():
+def test_fetch_failed_fails_fast_when_server_is_up():
+    # The server is up, so the fetch failed for another reason
+    # (e.g. the page blocked it). No restart, no retry, no chooser
+    # rounds — fail at once with the error named.
     browser = _stub_browser()
-    # Round 1: trigger runs, then a 25 s round wait.
-    browser._attach_not_verified()
-    assert browser._attach_rounds == 1
-    assert len(browser._run_js_calls) == 1
-    assert browser._poll_attach_calls == [25]
-    assert browser._fail_attach_calls == []
-    # Round 2 and 3: same again.
-    browser._attach_not_verified()
-    browser._attach_not_verified()
-    assert browser._attach_rounds == 3
-    assert len(browser._run_js_calls) == 3
-    assert browser._poll_attach_calls == [25, 25, 25]
-    assert browser._fail_attach_calls == []
-    # Round 4: no rounds left — fail for real.
-    browser._attach_not_verified()
-    assert browser._fail_attach_calls == [True]
-    assert len(browser._run_js_calls) == 3
+    browser._on_fetch_failed("Failed to fetch")
+    assert browser._fail_attach_calls == ["Failed to fetch"]
+    assert browser._restart_calls == []
+    assert browser._try_fetch_calls == []
 
 
-def test_attach_fails_fast_when_chooser_answered_but_no_preview():
-    # The retry is only for "chooser never opened". If Chromium did
-    # answer the chooser but no preview appeared, retrying the
-    # trigger cannot help — fail at once.
+def test_fetch_failed_restarts_server_once_then_retries_fetch():
+    # The server is down: restart it once and retry the fetch once.
     browser = _stub_browser()
-    browser.page.chooser_calls = 1
-    browser._attach_not_verified()
-    assert browser._attach_rounds == 0
-    assert browser._run_js_calls == []
-    assert browser._fail_attach_calls == [True]
+    browser._file_server = None
+    browser._try_fetch_attach = lambda: browser._try_fetch_calls.append(True)
+    browser._on_fetch_failed("Failed to fetch")
+    assert browser._restart_calls == [True]
+    assert browser._try_fetch_calls == [True]
+    assert browser._fail_attach_calls == []
 
 
-def test_attach_round_constants():
-    assert FacebookBrowser.attach_first_wait_s == 15
-    assert FacebookBrowser.attach_round_wait_s == 25
-    assert FacebookBrowser.attach_max_rounds == 3
-    # Same ~90 s worst case as before (15 + 3x25).
-    assert (
-        FacebookBrowser.attach_first_wait_s
-        + FacebookBrowser.attach_max_rounds * FacebookBrowser.attach_round_wait_s
-        == 90
+def test_fetch_failed_fails_after_one_retry():
+    # A retry already happened: a second definitive failure fails
+    # at once instead of restarting the server again.
+    browser = _stub_browser()
+    browser._file_server = None
+    browser._fetch_retried = True
+    browser._on_fetch_failed("Failed to fetch")
+    assert browser._restart_calls == []
+    assert browser._try_fetch_calls == []
+    assert browser._fail_attach_calls == ["Failed to fetch"]
+
+
+def test_fetch_failed_fails_when_restart_fails():
+    # Server down AND the restart itself failed: fail at once with
+    # the fetch error — there is no working path left.
+    browser = _stub_browser()
+    browser._file_server = None
+    browser._restart_file_server = lambda: (
+        browser._restart_calls.append(False) or False
     )
+    browser._on_fetch_failed("Failed to fetch")
+    assert browser._restart_calls == [False]
+    assert browser._try_fetch_calls == []
+    assert browser._fail_attach_calls == ["Failed to fetch"]
+
+
+def test_try_fetch_attach_fails_fast_without_server_url():
+    # No loopback URL (server down, file outside the cache dir):
+    # fail at once naming the cause — never wait on a chooser.
+    browser = _stub_browser()
+    browser._fetch_url_for = lambda path: None
+    browser._upload = {"part": {"file": "/cache/parts/part01.mp4"}}
+    browser._try_fetch_attach()
+    assert browser._fetch_tried is True
+    assert browser._fail_attach_calls == ["loopback server unavailable"]
+    assert browser._try_fetch_calls == []
+
+
+def test_fail_attach_names_fetch_error_in_message():
+    # The real _fail_attach: the failure message keeps the
+    # "Video file was not attached" marker (worker.py forgives
+    # attempts on that marker) and names the fetch error.
+    browser = FacebookBrowser.__new__(FacebookBrowser)
+    browser.page = SimpleNamespace(chooser_calls=0)
+    browser.view = SimpleNamespace(
+        url=lambda: SimpleNamespace(
+            toString=lambda: "https://www.facebook.com/profile.php?id=61596854948571"
+        )
+    )
+    seen = []
+    browser._fail = seen.append
+    browser._run_js = lambda code, cb: cb(
+        '{"inputs": 5, "inputs_with_files": false, "video_count": 0}'
+    )
+    browser._fail_attach(fetch_error="Failed to fetch")
+    assert len(seen) == 1
+    assert seen[0].startswith("Video file was not attached")
+    assert "direct attach failed (Failed to fetch)" in seen[0]
+    assert "file chooser never opened" in seen[0]
