@@ -24,7 +24,7 @@ from worker import Job, build_parts_for_job
 
 
 def test_version_is_1_4_12():
-    assert VERSION == "1.4.15"
+    assert VERSION == "1.4.16"
 
 
 # ------------------------------------------------------------------ build_part_title

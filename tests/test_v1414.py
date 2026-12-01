@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 
 def test_version_is_1_4_14():
-    assert config.VERSION == "1.4.15"
+    assert config.VERSION == "1.4.16"
 
 
 def test_format_bytes():

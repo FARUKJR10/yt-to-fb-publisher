@@ -12,9 +12,17 @@ every time.
 Fix: the app serves the part file over a loopback HTTP server and
 the page fetches it and assigns it to the file input with a
 DataTransfer — proven against a real https page (input held files=1,
-no dialog, no user activation). The chooser path survives only as a
-fallback. Parts that burned both attempts on the old bug get those
-attempts forgiven so Upload Now / Schedule All retries them.
+no dialog, no user activation). Parts that burned both attempts on
+the old bug get those attempts forgiven so Upload Now / Schedule All
+retries them.
+
+v1.4.16 — the chooser fallback is GONE (it could never open a
+chooser, and its 3 rounds x ~25 s burned ~2 min per part). A
+failed attach fails fast: one server restart + one fetch retry
+when the server was down, otherwise at once, with the fetch
+error named. The fetch URL is now fixed at
+http://localhost:3103 — the one loopback origin Facebook's CSP
+allows (http://127.0.0.1:* is blocked before any packet is sent).
 """
 
 import json
@@ -58,7 +66,7 @@ FUTURE = datetime(2026, 12, 1, 19, 0)
 
 
 def test_version_is_1_4_12():
-    assert VERSION == "1.4.15"
+    assert VERSION == "1.4.16"
     assert FacebookBrowser.attach_fetch_wait_s == 120
 
 
@@ -186,7 +194,7 @@ def test_fetch_result_none_when_undecided():
     assert fetch_attach_result_from_js(json.dumps({"fetch_result": "x"})) is None
 
 
-# ------------------------------------------------------------------ flow: fetch first, chooser fallback
+# ------------------------------------------------------------------ flow: fetch first, fail fast
 
 
 def _stub_browser():
@@ -194,11 +202,11 @@ def _stub_browser():
     browser = FacebookBrowser.__new__(FacebookBrowser)
     browser.page = SimpleNamespace(chooser_calls=0)
     browser.upload_step = SimpleNamespace(emit=lambda *a: None)
-    browser._attach_rounds = 0
     browser._fetch_tried = False
+    browser._fetch_retried = False
     browser._upload = {"part": {"no": 1, "file": "/cache/parts/part01.mp4"}}
     browser._file_server = SimpleNamespace(
-        url_for=lambda p: "http://127.0.0.1:54321/parts/part01.mp4"
+        url_for=lambda p: "http://localhost:3103/parts/part01.mp4"
     )
     browser._run_js_calls = []
     browser._poll_attach_calls = []
@@ -213,7 +221,7 @@ def _stub_browser():
     browser._poll_attach = lambda timeout_s, fetch_mode=False: (
         browser._poll_attach_calls.append((timeout_s, fetch_mode))
     )
-    browser._fail_attach = lambda: browser._fail_attach_calls.append(True)
+    browser._fail_attach = lambda fetch_error=None: browser._fail_attach_calls.append(fetch_error)
     browser._on_file_attached = lambda: browser._on_file_attached_calls.append(True)
     return browser
 
@@ -224,19 +232,23 @@ def test_composer_open_tries_fetch_first():
     assert browser._fetch_tried is True
     assert len(browser._run_js_calls) == 1
     fetch_js = browser._run_js_calls[0]
-    assert "http://127.0.0.1:54321/parts/part01.mp4" in fetch_js
+    assert "http://localhost:3103/parts/part01.mp4" in fetch_js
     assert "part01.mp4" in fetch_js
     # …then polls in fetch mode with the fetch wait, not the 15 s one.
     assert browser._poll_attach_calls == [(120, True)]
 
 
-def test_composer_open_falls_back_when_server_unavailable():
+def test_composer_open_fails_fast_when_server_unavailable():
+    # v1.4.16 — no server, no fetch URL: fail at once naming the
+    # cause. No 15 s chooser poll, no trigger rounds — those can
+    # never open a chooser.
     browser = _stub_browser()
     browser._file_server = None
     browser._on_composer_open()
     assert browser._fetch_tried is True
     assert browser._run_js_calls == []  # no fetch JS ran
-    assert browser._poll_attach_calls == [(15, False)]
+    assert browser._poll_attach_calls == []  # no chooser wait either
+    assert browser._fail_attach_calls == ["loopback server unavailable"]
 
 
 def _stub_browser_poll():
@@ -244,18 +256,23 @@ def _stub_browser_poll():
     browser = FacebookBrowser.__new__(FacebookBrowser)
     browser.page = SimpleNamespace(chooser_calls=0)
     browser.upload_step = SimpleNamespace(emit=lambda *a: None)
-    browser._attach_rounds = 0
     browser._fetch_tried = True
+    browser._fetch_retried = False
+    browser._file_server = object()  # server up
     browser._poll_js_calls = []
     browser._on_file_attached_calls = []
-    browser._attach_not_verified_calls = []
+    browser._fail_attach_calls = []
+    browser._restart_calls = []
+    browser._try_fetch_calls = []
 
     def poll_js(code, expect, on_ok, on_fail, timeout_s, interval_ms=1500):
         browser._poll_js_calls.append((code, expect, on_ok, on_fail, timeout_s))
 
     browser._poll_js = poll_js
     browser._on_file_attached = lambda: browser._on_file_attached_calls.append(True)
-    browser._attach_not_verified = lambda: browser._attach_not_verified_calls.append(True)
+    browser._fail_attach = lambda fetch_error=None: browser._fail_attach_calls.append(fetch_error)
+    browser._restart_file_server = lambda: browser._restart_calls.append(True) or True
+    browser._try_fetch_attach = lambda: browser._try_fetch_calls.append(True)
     return browser
 
 
@@ -277,10 +294,12 @@ def test_poll_attach_fetch_mode_verified_goes_to_encode():
     assert expect(diag) is True
     on_ok(diag)
     assert browser._on_file_attached_calls == [True]
-    assert browser._attach_not_verified_calls == []
 
 
-def test_poll_attach_fetch_mode_failed_fetch_falls_back():
+def test_poll_attach_fetch_mode_failed_fetch_fails_fast():
+    # v1.4.16 — a definitive fetch failure fails the part at once
+    # with the error named (the server is up here, so no restart
+    # or retry applies). No chooser fallback, no rounds.
     browser = _stub_browser_poll()
     browser._poll_attach(timeout_s=120, fetch_mode=True)
     _code, expect, on_ok, _on_fail, _t = browser._poll_js_calls[0]
@@ -291,7 +310,9 @@ def test_poll_attach_fetch_mode_failed_fetch_falls_back():
     assert expect(diag) is True
     on_ok(diag)
     assert browser._on_file_attached_calls == []
-    assert browser._attach_not_verified_calls == [True]
+    assert browser._fail_attach_calls == ["fetch-404"]
+    assert browser._restart_calls == []
+    assert browser._try_fetch_calls == []
 
 
 def test_poll_attach_fetch_mode_ok_without_files_keeps_waiting():
