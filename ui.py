@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_restart import spawn_restart_instance
+from cleanup import collect_cleanable_part_files, delete_files, format_bytes
 from crashlog import crash_log_path, log_event, rotate_crash_log
 from ffmpeg_cmd import extract_frame, grade_thumbnail, run_ffmpeg_with_progress
 from config import (
@@ -55,6 +56,7 @@ from config import (
     MAX_PART_LENGTH_MIN,
     MIN_PART_LENGTH_MIN,
     PART_LENGTH_STEP_MIN,
+    PARTS_DIR,
     SPEED_STEPS,
     WEBENGINE_PROFILE_DIR,
 )
@@ -582,7 +584,18 @@ class MainWindow(QMainWindow):
         self.sb_errors = QLabel()
         self.sb_log = QLabel("Log: app.log")
         self.sb_log.setToolTip(f"Crash + activity log: {crash_log_path()}")
-        for w in (self.sb_storage, self.sb_next, self.sb_gemini, self.sb_errors, self.sb_log):
+        # 🧹 Clean Storage (v1.4.14): free the cache on demand — the
+        # owner watched it sit at 8.2 GB because auto-cleanup only
+        # deletes after a confirmed upload. Lives right next to the
+        # Storage label so it is always visible.
+        self.clean_btn = QPushButton("Clean Storage")
+        self.clean_btn.setObjectName("ghost")
+        self.clean_btn.setToolTip(
+            "Delete cut part files to free space — the original video is kept, "
+            "deleted parts are re-cut when the job resumes, Facebook login untouched."
+        )
+        self.clean_btn.clicked.connect(self._on_clean_storage)
+        for w in (self.sb_storage, self.clean_btn, self.sb_next, self.sb_gemini, self.sb_errors, self.sb_log):
             self.statusbar.addPermanentWidget(w)
 
     def _build_left_card(self, card: QFrame):
@@ -1308,6 +1321,56 @@ class MainWindow(QMainWindow):
             f"Upload Now: {len(moved)} part(s) uploading one after another, right now."
         )
         self._rebuild_queue()
+        self._refresh_statusbar()
+
+    def _on_clean_storage(self):
+        """🧹 Clean Storage (v1.4.14): delete cut part files to free space.
+
+        Auto-cleanup only deletes after a confirmed upload, so the
+        cache sat at 8.2 GB with nothing succeeding yet. This deletes
+        cut part .mp4 + thumb files on demand — never a part that is
+        cutting or uploading right now, never the downloaded original,
+        never anything outside PARTS_DIR, never the Facebook login.
+        Deleted parts are simply re-cut from the original when the job
+        resumes (the cutter skips only parts whose file is on disk).
+        """
+        parts = [p for job in getattr(self.engine, "jobs", []) for p in job.parts]
+        cleanable, skipped = collect_cleanable_part_files(parts, PARTS_DIR)
+        if not cleanable:
+            self.report_box.append(
+                "Clean Storage: nothing to clean — no cut part files on disk."
+            )
+            return
+        total = sum(size for _p, size in cleanable)
+        skipped_note = (
+            f"\n\n{skipped} file(s) skipped — part(s) cutting or uploading right now."
+            if skipped
+            else ""
+        )
+        answer = QMessageBox.question(
+            self,
+            "Clean Storage",
+            f"Delete {len(cleanable)} part file(s) ({format_bytes(total)})?"
+            "\n\nThe original video is kept. Deleted parts will be re-cut "
+            "when the job resumes. Your Facebook login is not touched."
+            f"{skipped_note}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        sizes = dict(cleanable)
+        deleted, errors = delete_files([p for p, _s in cleanable])
+        freed = sum(sizes.get(p, 0) for p in deleted)
+        self.report_box.append(
+            f"Cleaned storage: freed {format_bytes(freed)} ({len(deleted)} part files)."
+        )
+        if errors:
+            self.report_box.append(
+                "Clean Storage: could not delete "
+                + ", ".join(str(p) for p, _e in errors)
+                + " — file(s) may be in use."
+            )
         self._refresh_statusbar()
 
     def _on_refresh(self):
