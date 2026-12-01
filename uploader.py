@@ -847,13 +847,30 @@ if QT_AVAILABLE:
 
         # ------------------------------------------------------------ navigation
         def open_facebook(self) -> None:
+            # v1.4.13: no-op on a shut-down browser instead of crashing
+            # on self.view == None (same dead-window crash as upload_part).
+            if self.view is None:
+                return
             self.view.load(QUrl(FACEBOOK_HOME_URL))
 
         def open_pages_bookmark(self) -> None:
+            if self.view is None:
+                return
             self.view.load(QUrl(FACEBOOK_PAGES_BOOKMARK_URL))
 
         def _run_js(self, code: str, callback) -> None:
-            self.view.page().runJavaScript(code, callback)
+            # v1.4.13: on a shut-down browser, answer with None so the
+            # pollers treat it as "not found" and fail gracefully via
+            # their timeout path, instead of raising AttributeError.
+            view = self.view
+            page = view.page() if view is not None else None
+            if page is None:
+                try:
+                    callback(None)
+                except Exception:
+                    pass
+                return
+            page.runJavaScript(code, callback)
 
         def check_login(self) -> None:
             def done(html):
@@ -981,6 +998,16 @@ if QT_AVAILABLE:
             self._composer_page_tried = 0  # 0 = videos tab, 1 = Page home
             self._attach_rounds = 0  # v1.4.9: file-trigger rounds used
             self._fetch_tried = False  # v1.4.11: direct attach tried yet
+            # v1.4.13: the browser window may have been closed (shutdown
+            # tore the view/page down). Fail fast with a clear message
+            # instead of crashing on self.page — the caller recreates
+            # the browser on the next attempt.
+            if self.page is None or self.view is None:
+                self.upload_finished.emit(
+                    False, "Facebook browser was closed — reopening it and retrying"
+                )
+                self._upload = None
+                return
             self.page.chooser_calls = 0
             self.page.last_chosen = None
             self.page.pending_file = part["file"]
