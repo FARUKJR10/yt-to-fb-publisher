@@ -16,6 +16,26 @@ refused with 404), and answers CORS (``Access-Control-Allow-Origin:
 *``) so the https Facebook page may fetch from it. It streams files
 in chunks — a several-hundred-MB part is never loaded whole into
 memory on the server side.
+
+v1.4.16 — WHY THE PORT IS FIXED AT 3103 (proven 2026-12-01, real
+Qt WebEngine against the real facebook.com page): Facebook's
+``Content-Security-Policy: connect-src`` whitelists exactly one
+loopback origin, ``http://localhost:3103`` — ``http://127.0.0.1:*``
+is NOT on the list. A fetch to any 127.0.0.1 URL is blocked by the
+browser before a single packet is sent ("Failed to fetch" in ~1 s,
+zero requests reach the server — the server was up and working the
+whole time). The old ephemeral-port URL could therefore NEVER work
+on facebook.com, whatever the port. The port is fixed, not
+ephemeral, and the URL host is ``localhost`` (which is what the CSP
+entry names). If 3103 is already taken, ``start()`` raises OSError
+and the caller logs it and fails the attach fast — there is no
+other port the page would be allowed to fetch from.
+
+The server also answers ``Access-Control-Allow-Private-Network:
+true`` on preflights (and GETs): Chrome's Private Network Access
+would otherwise block a public page fetching a loopback address.
+This Qt version does not send that preflight, but a newer Chromium
+might — the header costs nothing and keeps the fetch working.
 """
 
 from __future__ import annotations
@@ -26,6 +46,14 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+
+# v1.4.16 — fixed loopback origin (see the module docstring):
+# Facebook's CSP connect-src allows exactly http://localhost:3103.
+# The server binds 127.0.0.1 (loopback only); "localhost" in the URL
+# is what the CSP entry names and resolves to 127.0.0.1.
+LOOPBACK_PORT = 3103
+LOOPBACK_HOST = "localhost"
 
 
 class LoopbackFileServer:
@@ -39,13 +67,17 @@ class LoopbackFileServer:
 
     @property
     def base_url(self) -> str | None:
-        """e.g. ``http://127.0.0.1:54321`` once started, else None."""
+        """e.g. ``http://localhost:3103`` once started, else None."""
         if self.port is None:
             return None
-        return f"http://127.0.0.1:{self.port}"
+        return f"http://{LOOPBACK_HOST}:{self.port}"
 
     def start(self) -> None:
-        """Bind an ephemeral loopback port and serve in a daemon thread."""
+        """Bind the fixed loopback port and serve in a daemon thread.
+
+        Raises OSError when port 3103 is already in use — the caller
+        logs it; no other port would pass Facebook's CSP anyway.
+        """
         if self._httpd is not None:
             return
         server = self
@@ -60,7 +92,7 @@ class LoopbackFileServer:
             def log_message(self, *args):  # noqa: N802 - keep the log quiet
                 pass
 
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", LOOPBACK_PORT), Handler)
         self.port = self._httpd.server_address[1]
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, daemon=True
@@ -112,6 +144,10 @@ class LoopbackFileServer:
         handler.send_header("Access-Control-Allow-Origin", "*")
         handler.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         handler.send_header("Access-Control-Allow-Headers", "*")
+        # v1.4.16 — Private Network Access: a public page fetching a
+        # loopback address must see this on the preflight, or a
+        # Chromium that enforces PNA blocks the fetch outright.
+        handler.send_header("Access-Control-Allow-Private-Network", "true")
         handler.end_headers()
 
     def _handle(self, handler: BaseHTTPRequestHandler) -> None:
@@ -119,11 +155,13 @@ class LoopbackFileServer:
         if target is None:
             handler.send_response(404)
             handler.send_header("Access-Control-Allow-Origin", "*")
+            handler.send_header("Access-Control-Allow-Private-Network", "true")
             handler.end_headers()
             return
         mime, _ = mimetypes.guess_type(str(target))
         handler.send_response(200)
         handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.send_header("Access-Control-Allow-Private-Network", "true")
         handler.send_header("Content-Type", mime or "application/octet-stream")
         handler.send_header("Content-Length", str(target.stat().st_size))
         handler.end_headers()

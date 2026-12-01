@@ -78,6 +78,7 @@ from playlist import (
     PL_PICK_VIDEO_JS,
     extract_playlist_id,
 )
+from crashlog import log_event
 
 # ------------------------------------------------------------------ pure helpers
 
@@ -184,9 +185,17 @@ def composer_failure_detail(url: str) -> str:
 # The attach now goes DIRECT: the app serves the part file over a
 # loopback HTTP server (loopback_server.py) and the page fetches it and
 # assigns it to the file input with a DataTransfer — no dialog, no
-# user activation, proven against a real https page. The chooser path
-# survives only as a fallback when the direct attach is unavailable
-# or fails; the attach is still verified by the same diagnostic.
+# user activation, proven against a real https page.
+#
+# v1.4.16 — the chooser fallback is DEAD TOO, and so are its retry
+# rounds: a fetch failure used to burn 3 rounds x ~25 s of trigger
+# clicks that can never open a chooser, ~2 min per part for nothing
+# (owner's log 2026-12-01 21:41-21:45). A failed attach now fails
+# FAST — restart the loopback server once and retry the fetch once
+# if the server was down, otherwise fail the part at once with the
+# fetch error named. The attach is still verified by the same
+# diagnostic, and a timeout still gets one final verification check
+# so a file that DID attach is never reported as failed.
 
 def attach_diag_from_js(result) -> dict:
     """Parse the ``_ATTACH_DIAG_JS`` result into a diagnostic dict.
@@ -266,13 +275,18 @@ def attach_verified(diag: dict, chooser_calls: int) -> bool:
     return chooser_calls > 0 and int((diag or {}).get("video_count") or 0) > 0
 
 
-def attach_failure_detail(diag: dict, chooser_calls: int, url: str) -> str:
+def attach_failure_detail(
+    diag: dict, chooser_calls: int, url: str, fetch_error: str | None = None
+) -> str:
     """Diagnostic failure message for a failed attach.
 
     Names whether the file chooser ever opened, how many file inputs
     the page has, whether any holds a file, whether a video preview
     appeared, and the page URL — the five facts that decide the next
-    fix, straight from app.log.
+    fix, straight from app.log. ``fetch_error`` (v1.4.16) names the
+    direct-attach failure when the fetch itself is the cause, so the
+    log says WHY the file never attached instead of only that the
+    chooser never opened.
     """
     diag = diag or {}
     if chooser_calls > 0:
@@ -280,26 +294,17 @@ def attach_failure_detail(diag: dict, chooser_calls: int, url: str) -> str:
     else:
         chooser = "file chooser never opened"
     where = (url or "").strip() or "unknown page"
+    detail = "Video file was not attached — "
+    if fetch_error:
+        detail += f"direct attach failed ({fetch_error}); "
     return (
-        "Video file was not attached — "
-        f"{chooser}; {int(diag.get('inputs') or 0)} file input(s) on page, "
+        detail
+        + f"{chooser}; {int(diag.get('inputs') or 0)} file input(s) on page, "
         f"{'one holds a file' if diag.get('inputs_with_files') else 'none holds a file'}, "
         f"{int(diag.get('video_count') or 0)} video preview(s)"
         + (" in the composer dialog" if diag.get("in_dialog") else "")
         + f" (page: {where})"
     )
-
-
-# Second file-trigger strategies (v1.4.4): the media button click
-# sometimes only opens a picker UI — the file input itself needs a
-# second click ("Add video" / "Upload video" / "Select video"), or
-# the input can be clicked directly. Tried only when the chooser
-# never opened at all.
-FILE_TRIGGER_STRATEGIES = (
-    "text-add-video",  # visible text: Add video / Upload video / ...
-    "label-click",  # click the <label> for a hidden file input
-    "input-click",  # click an <input type=file> directly
-)
 
 
 def extract_page_links(links: list[dict]) -> list[dict]:
@@ -594,40 +599,6 @@ _FETCH_ATTACH_DIAG_JS = """
 })()
 """
 
-_TRIGGER_FILE_INPUT_JS = """
-(() => {
-  const clickByText = (name, re) => {
-    try {
-      const els = document.querySelectorAll('[role="button"], a, button');
-      for (const el of els) {
-        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim();
-        if (label && re.test(label)) { el.click(); return name; }
-      }
-    } catch (e) {}
-    return '';
-  };
-  let m = clickByText('text-add-video', /add video|upload video|select video|add photos?\\/videos?/i);
-  if (m) return m;
-  try {
-    // v1.4.9 — click the <label> for the file input BEFORE the input
-    // itself: clicking a label opens the chooser even when the input
-    // is hidden (Facebook hides the real input), while a programmatic
-    // click on a display:none input is a no-op.
-    const inp = document.querySelector('input[type=file]');
-    if (inp) {
-      if (inp.id) {
-        const lab = document.querySelector('label[for="' + inp.id + '"]');
-        if (lab) { lab.click(); return 'label-click'; }
-      }
-      const parentLabel = inp.closest('label');
-      if (parentLabel) { parentLabel.click(); return 'label-click'; }
-      inp.click(); return 'input-click';
-    }
-  } catch (e) {}
-  return '';
-})()
-"""
-
 _ENCODE_READY_JS = """
 (() => {
   // English "ready" text (fast path when the UI is English).
@@ -774,20 +745,15 @@ if QT_AVAILABLE:
         scrape_interval_ms = 1500
         scrape_max_attempts = 7
 
-        # Attach wait (v1.4.4, rounds v1.4.9): a 10-minute 1080p part
-        # is a large file and Facebook can take a while to show the
-        # video preview after the file is picked. Total wait is ~90 s:
-        # a first wait, then — only when the chooser never opened —
-        # up to attach_max_rounds file-trigger rounds, each followed
-        # by a round wait. Class attributes so tests can shrink them.
-        attach_first_wait_s = 15
-        attach_round_wait_s = 25
-        attach_max_rounds = 3
-
         # Direct attach wait (v1.4.11): the fetch of a several-hundred-MB
         # part over loopback usually takes seconds, but a slow disk can
         # stretch it — bounded, and a definitive fetch failure ends the
         # wait early instead of sitting out the whole timeout.
+        # v1.4.16: the old chooser rounds (attach_first_wait_s /
+        # attach_round_wait_s / attach_max_rounds, ~90 s of trigger
+        # clicks) are GONE — programmatic clicks can never open the
+        # chooser, so a failed attach fails fast instead of burning
+        # ~2 min per part.
         attach_fetch_wait_s = 120
 
         def __init__(self, profile_dir: str | Path, parent=None):
@@ -809,16 +775,15 @@ if QT_AVAILABLE:
             self.view.setPage(self.page)
             # v1.4.11 — direct attach: the loopback file server the
             # page fetches part files from (no file dialog at all).
-            # A failed start is NOT fatal: the upload falls back to
-            # the old chooser path and logs that the direct attach
-            # was unavailable.
+            # v1.4.16: the start is LOGGED (port, or the exact bind
+            # error) — the owner's 2026-12-01 log had zero loopback
+            # lines, so a dead server was indistinguishable from a
+            # working one. A failed start is still NOT fatal here:
+            # the attach fails fast later with the cause named.
             self._file_server = None
-            try:
-                self._file_server = LoopbackFileServer(CACHE_DIR)
-                self._file_server.start()
-            except Exception:
-                self._file_server = None
             self._fetch_tried = False
+            self._fetch_retried = False
+            self._restart_file_server()
             layout = QVBoxLayout(self)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.addWidget(self.view)
@@ -875,6 +840,41 @@ if QT_AVAILABLE:
             app = QApplication.instance()
             if app is not None:
                 app.processEvents()
+
+        def _restart_file_server(self) -> bool:
+            """(Re)start the loopback file server. True when serving.
+
+            v1.4.16: the server binds the FIXED port 3103 as
+            ``http://localhost:3103`` — the one loopback origin
+            Facebook's CSP allows. A bind failure (port already in
+            use) is logged with the exact error instead of being
+            swallowed: there is no other port the page could fetch
+            from, so the attach must fail fast with that cause.
+            Safe to call more than once; stops a running server first.
+            """
+            old = getattr(self, "_file_server", None)
+            if old is not None:
+                try:
+                    old.stop()
+                except Exception:
+                    pass
+                self._file_server = None
+            try:
+                server = LoopbackFileServer(CACHE_DIR)
+                server.start()
+            except Exception as e:  # noqa: BLE001 - log + report, never crash
+                log_event(
+                    "loopback server FAILED to start "
+                    f"(http://localhost:3103): {e!r} — direct attach unavailable"
+                )
+                self._file_server = None
+                return False
+            self._file_server = server
+            log_event(
+                f"loopback server started on {server.base_url} "
+                f"(serving {CACHE_DIR})"
+            )
+            return True
 
         # ------------------------------------------------------------ navigation
         def open_facebook(self) -> None:
@@ -1027,8 +1027,10 @@ if QT_AVAILABLE:
             """
             self._upload = {"page": page, "part": part}
             self._composer_page_tried = 0  # 0 = videos tab, 1 = Page home
-            self._attach_rounds = 0  # v1.4.9: file-trigger rounds used
             self._fetch_tried = False  # v1.4.11: direct attach tried yet
+            # v1.4.16: the one server-restart + fetch retry allowed
+            # after a definitive fetch failure (see _on_fetch_failed).
+            self._fetch_retried = False
             # v1.4.13: the browser window may have been closed (shutdown
             # tore the view/page down). Fail fast with a clear message
             # instead of crashing on self.page — the caller recreates
@@ -1138,10 +1140,11 @@ if QT_AVAILABLE:
             v1.4.11 — Chromium refuses the file chooser from
             programmatic clicks, so the file is fetched by the page
             itself and assigned to the composer dialog's file input
-            with a DataTransfer. When the server cannot serve the
-            file (not started, or the file is outside the cache dir),
-            fall back to the old chooser wait — the trigger rounds
-            in _attach_not_verified are the second fallback.
+            with a DataTransfer. v1.4.16: when the server cannot serve
+            the file (not started, or the file is outside the cache
+            dir), fail FAST with the cause named — the file chooser
+            can never open without a real user click, so waiting on
+            it only burns ~2 min per part.
             """
             self._fetch_tried = True
             part = self._upload["part"]
@@ -1149,9 +1152,10 @@ if QT_AVAILABLE:
             if not url:
                 self.upload_step.emit(
                     "choose_file",
-                    "Direct attach unavailable — trying file chooser",
+                    "Direct attach unavailable — loopback server is down"
+                    " — failing fast (no file chooser will open)",
                 )
-                self._poll_attach(timeout_s=self.attach_first_wait_s)
+                self._fail_attach(fetch_error="loopback server unavailable")
                 return
             js = _SET_FILE_VIA_FETCH_JS % (
                 json.dumps(url),
@@ -1172,8 +1176,12 @@ if QT_AVAILABLE:
 
             fetch_mode (v1.4.11): the poll also watches the direct
             attach's own result — a definitive fetch failure ends
-            the wait early and falls back to the chooser instead of
-            sitting out the whole fetch timeout.
+            the wait early instead of sitting out the whole timeout.
+            v1.4.16: that failure goes to _on_fetch_failed (one
+            server restart + one fetch retry, then fail fast) — never
+            to chooser rounds. A timeout gets one final verification
+            check (_on_attach_timeout) so a file that DID attach is
+            never reported as failed.
             """
             code = _FETCH_ATTACH_DIAG_JS if fetch_mode else _ATTACH_DIAG_JS
 
@@ -1191,58 +1199,76 @@ if QT_AVAILABLE:
                 if attach_verified(diag, self.page.chooser_calls):
                     self._on_file_attached()
                     return
-                # Fetch mode, definitive fetch failure — fall back
-                # to the chooser instead of failing the part.
+                # Fetch mode, definitive fetch failure — restart the
+                # server once and retry the fetch once, else fail
+                # fast (see _on_fetch_failed).
                 fr = fetch_attach_result_from_js(result) or {}
-                self.upload_step.emit(
-                    "choose_file",
-                    f"Direct attach failed ({fr.get('error') or 'unknown error'})"
-                    " — trying file chooser",
-                )
-                self._attach_not_verified()
+                self._on_fetch_failed(fr.get("error") or "unknown error")
 
             self._poll_js(
                 code,
                 expect,
                 on_ok,
-                lambda: self._attach_not_verified(),
+                lambda: self._on_attach_timeout(),
                 timeout_s=timeout_s,
             )
 
-        def _attach_not_verified(self) -> None:
-            if self.page.chooser_calls == 0 and self._attach_rounds < self.attach_max_rounds:
-                # The media-button click never opened a file chooser —
-                # try a secondary file trigger again (up to
-                # attach_max_rounds rounds). Parts 1 & 2 of the
-                # owner's drama failed here once each and then Part 3
-                # attached fine: the click is flaky, so retry it
-                # inside this attempt instead of burning the part's
-                # upload attempt on one unlucky click.
-                self._attach_rounds += 1
-                self.upload_step.emit(
-                    "choose_file",
-                    f"No chooser opened — retrying file trigger "
-                    f"(round {self._attach_rounds}/{self.attach_max_rounds})",
-                )
-                self._run_js(_TRIGGER_FILE_INPUT_JS, self._on_trigger_clicked)
-                return
-            self._fail_attach()
+        def _on_fetch_failed(self, error: str) -> None:
+            """A definitive fetch failure: one recovery attempt, then
+            fail the part fast — never the old chooser rounds.
 
-        def _on_trigger_clicked(self, strategy) -> None:
-            if strategy:
-                self.upload_step.emit(
-                    "choose_file",
-                    f"No chooser opened — tried second file trigger ({strategy})",
-                )
-            else:
-                self.upload_step.emit(
-                    "choose_file",
-                    "No chooser opened and no second file trigger found — still waiting",
-                )
-            self._poll_attach(timeout_s=self.attach_round_wait_s)
+            v1.4.16: if the loopback server is down, restart it and
+            retry the fetch exactly once. If the server is up (the
+            fetch failed for another reason — e.g. the page blocked
+            it), or the restart itself failed, or a retry already
+            happened, fail at once with the fetch error named: a
+            failed attach costs seconds, not ~2 min of futile
+            trigger clicks per part.
+            """
+            server = getattr(self, "_file_server", None)
+            if server is None and not self._fetch_retried:
+                self._fetch_retried = True
+                if self._restart_file_server():
+                    self.upload_step.emit(
+                        "choose_file",
+                        "Direct attach failed — loopback server was down,"
+                        " restarted it, retrying the fetch once…",
+                    )
+                    self._try_fetch_attach()
+                    return
+            self.upload_step.emit(
+                "choose_file",
+                f"Direct attach failed ({error}) — failing fast,"
+                " no file chooser will open",
+            )
+            self._fail_attach(fetch_error=error)
 
-        def _fail_attach(self) -> None:
-            """Fail with a diagnostic, not a bare 'not attached'."""
+        def _on_attach_timeout(self) -> None:
+            """Attach poll timed out with no definitive result.
+
+            One final diagnostic check so a file that DID attach is
+            never reported as failed — then fail fast with whatever
+            the diagnostic says. No chooser rounds (v1.4.16).
+            """
+
+            def done(result):
+                diag = attach_diag_from_js(result)
+                if attach_verified(diag, self.page.chooser_calls):
+                    self._on_file_attached()
+                    return
+                fr = fetch_attach_result_from_js(result) or {}
+                self._fail_attach(fetch_error=fr.get("error"))
+
+            self._run_js(_FETCH_ATTACH_DIAG_JS, done)
+
+        def _fail_attach(self, fetch_error: str | None = None) -> None:
+            """Fail with a diagnostic, not a bare 'not attached'.
+
+            ``fetch_error`` (v1.4.16) is the direct-attach failure
+            when the fetch itself is the cause — it is named in the
+            message so the next log says WHY, not just THAT, the
+            file never attached.
+            """
 
             def done(result):
                 diag = attach_diag_from_js(result)
@@ -1251,7 +1277,9 @@ if QT_AVAILABLE:
                 except Exception:
                     url = ""
                 self._fail(
-                    attach_failure_detail(diag, self.page.chooser_calls, url)
+                    attach_failure_detail(
+                        diag, self.page.chooser_calls, url, fetch_error
+                    )
                 )
 
             self._run_js(_ATTACH_DIAG_JS, done)

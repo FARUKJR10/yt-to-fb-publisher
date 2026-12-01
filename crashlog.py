@@ -22,7 +22,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from config import CONFIG_DIR
+from config import CONFIG_DIR, VERSION
 
 LOG_NAME = "app.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -137,5 +137,8 @@ def init_crash_logging(log_dir: str | Path | None = None) -> Path:
         except OSError:
             _fault_file = None
         _installed = True
-    log_event("startup: YT to FB Publisher-Faruk starting")
+    log_event(
+        f"startup: YT to FB Publisher-Faruk v{VERSION} starting"
+    )  # v1.4.16: the version is in the log from the first line, so
+    # the next failure is diagnosable without guessing the build.
     return path
