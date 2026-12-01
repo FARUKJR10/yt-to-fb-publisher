@@ -159,6 +159,36 @@ def build_parts_for_job(job: Job, short_title: str, description: str, hashtags: 
 # succeeded (those are status "scheduled" and are never retried).
 MAX_UPLOAD_ATTEMPTS = 2
 
+# v1.4.11 — the attach-failure marker: parts that failed with this
+# error burned their attempts on the file-chooser bug (Chromium
+# refuses the chooser from programmatic clicks, so NO part could
+# attach at all in v1.4.4–v1.4.10). Those attempts are forgiven so
+# the parts can retry with the direct attach — other failures
+# (timeouts, cut errors, …) are never forgiven.
+ATTACH_FAILURE_MARKER = "Video file was not attached"
+
+
+def reset_attach_failed_attempts(parts: list[Part]) -> int:
+    """Forgive attempts burned by the attach bug (v1.4.11).
+
+    Parts that failed with the attach error AND already used up both
+    attempts get their attempts reset to 0 so the retry entry points
+    (Upload Now, Schedule All, in-run retry, app-start restore) pick
+    them up again with the direct attach. Parts with attempts left
+    need no reset, and parts that failed for any other reason are
+    never touched. Returns how many parts were reset.
+    """
+    reset = 0
+    for p in parts:
+        if (
+            p.status == "failed"
+            and p.attempts >= MAX_UPLOAD_ATTEMPTS
+            and ATTACH_FAILURE_MARKER in (p.error or "")
+        ):
+            p.attempts = 0
+            reset += 1
+    return reset
+
 
 def plan_retry_slots(parts: list[Part], after: datetime) -> list[datetime]:
     """Retry slots for failed parts: 1 hour apart, in part order.
@@ -694,6 +724,15 @@ if QT_AVAILABLE:
             1-hour-apart slots after the last part's slot, in part
             order. Returns how many parts were retried.
             """
+            # v1.4.11 — forgive attempts burned by the attach bug so
+            # those parts can retry with the direct attach.
+            forgiven = reset_attach_failed_attempts(job.parts)
+            if forgiven:
+                self._log(
+                    job, None, "retrying",
+                    f"Forgave {forgiven} part(s) whose attempts were "
+                    "burned by the attach bug — retrying with direct attach",
+                )
             failed = [
                 p for p in job.parts
                 if p.status == "failed"
@@ -755,6 +794,11 @@ if QT_AVAILABLE:
             scheduling.
             """
             now = now or datetime.now()
+            # v1.4.11 — forgive attempts burned by the attach bug so
+            # those parts can be scheduled again with the direct attach.
+            for _job in self.jobs:
+                if reset_attach_failed_attempts(_job.parts):
+                    self._save(_job)
             # Hours already taken by parts that keep their slot:
             # confirmed uploads, uploads in progress, and ready parts
             # whose slot is still in the future (already scheduled).
@@ -855,6 +899,11 @@ if QT_AVAILABLE:
             empty when nothing needed moving.
             """
             now = now or datetime.now()
+            # v1.4.11 — forgive attempts burned by the attach bug so
+            # those parts can upload now with the direct attach.
+            for _job in self.jobs:
+                if reset_attach_failed_attempts(_job.parts):
+                    self._save(_job)
             moved: list[tuple[str, int, datetime]] = []
             requeued = False
             for job in self.jobs:
@@ -922,6 +971,9 @@ if QT_AVAILABLE:
                 if any(j.id == job_dict.get("id") for j in self.jobs):
                     continue
                 job = Job.from_dict(job_dict)
+                # v1.4.11 — forgive attempts burned by the attach bug
+                # so those parts can retry with the direct attach.
+                reset_attach_failed_attempts(job.parts)
                 retryable = [
                     p for p in job.parts
                     if p.status in ("failed", "uploading")

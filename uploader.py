@@ -53,10 +53,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from config import (
+    CACHE_DIR,
     FACEBOOK_HOME_URL,
     FACEBOOK_PAGES_BOOKMARK_URL,
     UPLOAD_ENCODE_WAIT_S,
 )
+from loopback_server import LoopbackFileServer
 
 # ------------------------------------------------------------------ pure helpers
 
@@ -154,6 +156,18 @@ def composer_failure_detail(url: str) -> str:
 # dialog when one is open). The video preview only counts once the
 # chooser was actually answered — a <video> already sitting on the
 # Page videos tab must never fake a success.
+#
+# v1.4.11 — the whole chooser path is DEAD: Chromium in Qt WebEngine
+# refuses the file chooser from programmatic JS clicks ("File chooser
+# dialog can only be shown with a user activation" — proven on this
+# VM: every JS-click variant scored 0 chooseFiles calls, and the
+# owner's Parts 1-13 all failed with "file chooser never opened").
+# The attach now goes DIRECT: the app serves the part file over a
+# loopback HTTP server (loopback_server.py) and the page fetches it and
+# assigns it to the file input with a DataTransfer — no dialog, no
+# user activation, proven against a real https page. The chooser path
+# survives only as a fallback when the direct attach is unavailable
+# or fails; the attach is still verified by the same diagnostic.
 
 def attach_diag_from_js(result) -> dict:
     """Parse the ``_ATTACH_DIAG_JS`` result into a diagnostic dict.
@@ -182,6 +196,27 @@ def attach_diag_from_js(result) -> dict:
         pass
     diag["in_dialog"] = bool(parsed.get("in_dialog"))
     return diag
+
+
+def fetch_attach_result_from_js(result) -> dict | None:
+    """Parse the ``fetch_result`` field of a ``_FETCH_ATTACH_DIAG_JS`` result.
+
+    v1.4.11 — the direct attach runs async (fetch), so its outcome
+    is a separate fact from the attach diagnostic. None when the
+    result is missing/malformed or carries no fetch result yet (the
+    fetch is still in flight) — callers treat None as "not decided
+    yet", never as a failure.
+    """
+    if not isinstance(result, str) or not result.strip():
+        return None
+    try:
+        parsed = json.loads(result)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    fr = parsed.get("fetch_result")
+    return fr if isinstance(fr, dict) else None
 
 
 def composer_title(part: dict) -> str:
@@ -478,6 +513,68 @@ _ATTACH_DIAG_JS = """
 })()
 """
 
+# Direct attach (v1.4.11): fetch the part file from the app's loopback
+# server and assign it to the file input with a DataTransfer — no file
+# dialog, no user activation (Chromium refuses the chooser from
+# programmatic clicks, so the chooser path can never work). The result
+# is written to window.__attach_result as a JSON string: runJavaScript
+# does NOT await promises (an async IIFE returns ''), and a plain JS
+# object return converts to '' — so the poller reads the result back
+# with a separate sync snippet (_FETCH_ATTACH_DIAG_JS below).
+# Takes (url, filename) via %-formatting.
+_SET_FILE_VIA_FETCH_JS = """
+((url, filename) => {
+  window.__attach_result = '';
+  const done = (obj) => {
+    try { window.__attach_result = JSON.stringify(obj); } catch (e) {}
+  };
+  // Prefer the input inside the composer dialog; fall back to the
+  // first enabled file input on the page.
+  const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+  const scope = dialog || document;
+  let inp = scope.querySelector('input[type=file]:not([disabled])');
+  if (!inp) {
+    const all = [...document.querySelectorAll('input[type=file]')].filter(i => !i.disabled);
+    inp = all.length ? all[0] : null;
+  }
+  if (!inp) { done({ok: false, error: 'no-file-input'}); return; }
+  fetch(url).then((resp) => {
+    if (!resp.ok) { done({ok: false, error: 'fetch-' + resp.status}); return null; }
+    return resp.blob();
+  }).then((blob) => {
+    if (!blob) return;
+    const file = new File([blob], filename, {type: 'video/mp4'});
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    inp.files = dt.files;
+    inp.dispatchEvent(new Event('change', {bubbles: true}));
+    inp.dispatchEvent(new Event('input', {bubbles: true}));
+    done({ok: true, files: inp.files.length, name: filename, size: file.size});
+  }).catch((e) => done({ok: false, error: String((e && e.message) || e)}));
+})(%s, %s)
+"""
+
+# Same diagnostic as _ATTACH_DIAG_JS, plus the direct-attach result
+# (window.__attach_result, parsed here so Python gets a plain object).
+_FETCH_ATTACH_DIAG_JS = """
+(() => {
+  const inputs = [...document.querySelectorAll('input[type=file]')];
+  const withFiles = inputs.some(i => i.files && i.files.length > 0);
+  const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+  const scope = dialog || document;
+  let fetchResult = null;
+  try { fetchResult = window.__attach_result ? JSON.parse(window.__attach_result) : null; }
+  catch (e) { fetchResult = {ok: false, error: 'bad-result'}; }
+  return JSON.stringify({
+    inputs: inputs.length,
+    inputs_with_files: withFiles,
+    video_count: scope.querySelectorAll('video').length,
+    in_dialog: !!dialog,
+    fetch_result: fetchResult
+  });
+})()
+"""
+
 _TRIGGER_FILE_INPUT_JS = """
 (() => {
   const clickByText = (name, re) => {
@@ -663,6 +760,12 @@ if QT_AVAILABLE:
         attach_round_wait_s = 25
         attach_max_rounds = 3
 
+        # Direct attach wait (v1.4.11): the fetch of a several-hundred-MB
+        # part over loopback usually takes seconds, but a slow disk can
+        # stretch it — bounded, and a definitive fetch failure ends the
+        # wait early instead of sitting out the whole timeout.
+        attach_fetch_wait_s = 120
+
         def __init__(self, profile_dir: str | Path, parent=None):
             super().__init__(parent)
             self.profile_dir = Path(profile_dir)
@@ -680,6 +783,18 @@ if QT_AVAILABLE:
             self.page = UploadPage(self.profile, self.view)
             self.page.chooser_hook = self._on_chooser_called
             self.view.setPage(self.page)
+            # v1.4.11 — direct attach: the loopback file server the
+            # page fetches part files from (no file dialog at all).
+            # A failed start is NOT fatal: the upload falls back to
+            # the old chooser path and logs that the direct attach
+            # was unavailable.
+            self._file_server = None
+            try:
+                self._file_server = LoopbackFileServer(CACHE_DIR)
+                self._file_server.start()
+            except Exception:
+                self._file_server = None
+            self._fetch_tried = False
             layout = QVBoxLayout(self)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.addWidget(self.view)
@@ -704,6 +819,13 @@ if QT_AVAILABLE:
             if self._shutdown:
                 return
             self._shutdown = True
+            server = getattr(self, "_file_server", None)
+            if server is not None:
+                try:
+                    server.stop()
+                except Exception:
+                    pass
+                self._file_server = None
             view = getattr(self, "view", None)
             profile = getattr(self, "profile", None)
             self.view = None
@@ -858,6 +980,7 @@ if QT_AVAILABLE:
             self._upload = {"page": page, "part": part}
             self._composer_page_tried = 0  # 0 = videos tab, 1 = Page home
             self._attach_rounds = 0  # v1.4.9: file-trigger rounds used
+            self._fetch_tried = False  # v1.4.11: direct attach tried yet
             self.page.chooser_calls = 0
             self.page.last_chosen = None
             self.page.pending_file = part["file"]
@@ -937,21 +1060,93 @@ if QT_AVAILABLE:
             self.upload_step.emit(
                 "choose_file", "Composer open — waiting for file to attach"
             )
-            self._poll_attach(timeout_s=self.attach_first_wait_s)
+            # v1.4.11 — direct attach FIRST (no file dialog): the
+            # chooser path is only the fallback when this fails.
+            self._try_fetch_attach()
 
-        def _poll_attach(self, timeout_s: float) -> None:
+        def _fetch_url_for(self, path: str) -> str | None:
+            """Loopback URL for a part file, or None when unavailable."""
+            server = getattr(self, "_file_server", None)
+            if server is None:
+                return None
+            try:
+                return server.url_for(path)
+            except Exception:
+                return None
+
+        def _try_fetch_attach(self) -> None:
+            """Attach the part file by fetching it from the loopback server.
+
+            v1.4.11 — Chromium refuses the file chooser from
+            programmatic clicks, so the file is fetched by the page
+            itself and assigned to the composer dialog's file input
+            with a DataTransfer. When the server cannot serve the
+            file (not started, or the file is outside the cache dir),
+            fall back to the old chooser wait — the trigger rounds
+            in _attach_not_verified are the second fallback.
+            """
+            self._fetch_tried = True
+            part = self._upload["part"]
+            url = self._fetch_url_for(part["file"])
+            if not url:
+                self.upload_step.emit(
+                    "choose_file",
+                    "Direct attach unavailable — trying file chooser",
+                )
+                self._poll_attach(timeout_s=self.attach_first_wait_s)
+                return
+            js = _SET_FILE_VIA_FETCH_JS % (
+                json.dumps(url),
+                json.dumps(Path(part["file"]).name),
+            )
+            self.upload_step.emit(
+                "choose_file", "Attaching video directly (no file dialog)…"
+            )
+            self._run_js(js, lambda _r: None)
+            self._poll_attach(timeout_s=self.attach_fetch_wait_s, fetch_mode=True)
+
+        def _poll_attach(self, timeout_s: float, fetch_mode: bool = False) -> None:
             """Poll the attach diagnostic until verified or timeout.
 
             Verified = a file input still holds the file, OR the
             chooser was answered and a video preview appeared (the
             input may have been unmounted after the file was read).
+
+            fetch_mode (v1.4.11): the poll also watches the direct
+            attach's own result — a definitive fetch failure ends
+            the wait early and falls back to the chooser instead of
+            sitting out the whole fetch timeout.
             """
+            code = _FETCH_ATTACH_DIAG_JS if fetch_mode else _ATTACH_DIAG_JS
+
+            def expect(result):
+                diag = attach_diag_from_js(result)
+                if attach_verified(diag, self.page.chooser_calls):
+                    return True
+                if fetch_mode:
+                    fr = fetch_attach_result_from_js(result)
+                    return isinstance(fr, dict) and fr.get("ok") is False
+                return False
+
+            def on_ok(result):
+                diag = attach_diag_from_js(result)
+                if attach_verified(diag, self.page.chooser_calls):
+                    self._on_file_attached()
+                    return
+                # Fetch mode, definitive fetch failure — fall back
+                # to the chooser instead of failing the part.
+                fr = fetch_attach_result_from_js(result) or {}
+                self.upload_step.emit(
+                    "choose_file",
+                    f"Direct attach failed ({fr.get('error') or 'unknown error'})"
+                    " — trying file chooser",
+                )
+                self._attach_not_verified()
+
             self._poll_js(
-                _ATTACH_DIAG_JS,
-                lambda r: attach_verified(
-                    attach_diag_from_js(r), self.page.chooser_calls
-                ),
-                lambda _r: self._on_file_attached(),
+                code,
+                expect,
+                on_ok,
                 lambda: self._attach_not_verified(),
                 timeout_s=timeout_s,
             )
