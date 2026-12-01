@@ -461,6 +461,10 @@ class MainWindow(QMainWindow):
         self.engine.overall_changed.connect(self._on_overall_changed)
         self.engine.log_entry.connect(self._on_log_entry)
         self.engine.request_upload.connect(self._on_request_upload)
+        # v1.4.15 — one playlist per video (fire-and-forget; the
+        # engine never waits for a playlist result).
+        self.engine.request_playlist_create.connect(self._on_request_playlist_create)
+        self.engine.request_playlist_add.connect(self._on_request_playlist_add)
         self._browser_window: BrowserWindow | None = None
         self._current_job: Job | None = None
         self._video_info: dict | None = None
@@ -1585,6 +1589,45 @@ class MainWindow(QMainWindow):
             log_event(f"upload request failed: {exc}")
             self.engine.deliver_upload_result(False, f"upload could not start: {exc}")
 
+    def _on_playlist_step(self, step, detail):
+        """Browser playlist step: report log only (no progress mapping)."""
+        self.report_box.append(f"[{step}] {detail}")
+        log_event(f"playlist step: {step} — {detail}")
+
+    @Slot(object, object)
+    def _on_request_playlist_create(self, page, payload):
+        # Fail-soft (v1.4.15): a playlist failure is delivered to the
+        # engine as "not created" — it never raises out of this slot
+        # and never touches the upload running alongside it.
+        try:
+            browser = self._ensure_browser()
+            browser.browser.create_playlist(
+                page, payload.get("job_id", ""), payload.get("title", "")
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_event(f"playlist create request failed: {exc}")
+            self.engine.deliver_playlist_create(payload.get("job_id", ""), None, None)
+
+    @Slot(object, object)
+    def _on_request_playlist_add(self, page, payload):
+        try:
+            browser = self._ensure_browser()
+            browser.browser.add_video_to_playlist(
+                page,
+                payload.get("job_id", ""),
+                payload.get("playlist_id", ""),
+                payload.get("part_no", 0),
+                payload.get("title", ""),
+                video_url=payload.get("url"),
+                playlist_url=payload.get("playlist_url"),
+                playlist_title=payload.get("playlist_title"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_event(f"playlist add request failed: {exc}")
+            self.engine.deliver_playlist_add(
+                payload.get("job_id", ""), payload.get("part_no", 0), False
+            )
+
     # ------------------------------------------------------------ browser / dialogs
     def _ensure_browser(self):
         bw = self._browser_window
@@ -1606,6 +1649,14 @@ class MainWindow(QMainWindow):
                     pass
                 bw = None
                 self._browser_window = None
+                # v1.4.15: any playlist op running in the dead window
+                # will never answer — clear the engine's in-flight
+                # flag so the next published part retries the creation
+                # instead of waiting forever.
+                try:
+                    self.engine.reset_playlist_state()
+                except Exception:
+                    pass
         if bw is None:
             self._browser_window = BrowserWindow(self.state, self._on_pages_found, self)
             self.engine.set_page(self.state.selected_page)
@@ -1614,6 +1665,16 @@ class MainWindow(QMainWindow):
             )
             self._browser_window.browser.upload_step.connect(
                 lambda step, detail: self._on_upload_step(step, detail)
+            )
+            # v1.4.15 — playlist outcomes are advisory only.
+            self._browser_window.browser.playlist_create_finished.connect(
+                self.engine.deliver_playlist_create
+            )
+            self._browser_window.browser.playlist_add_finished.connect(
+                self.engine.deliver_playlist_add
+            )
+            self._browser_window.browser.playlist_step.connect(
+                lambda step, detail: self._on_playlist_step(step, detail)
             )
         return self._browser_window
 
