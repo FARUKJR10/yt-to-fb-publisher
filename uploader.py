@@ -59,6 +59,25 @@ from config import (
     UPLOAD_ENCODE_WAIT_S,
 )
 from loopback_server import LoopbackFileServer
+from playlist import (
+    ADD_CONFIRM_PATTERNS,
+    ADD_VIDEOS_PATTERNS,
+    BUSINESS_SUITE_HOME_URL,
+    CONTENT_NAV_PATTERNS,
+    CREATE_PLAYLIST_PATTERNS,
+    PLAYLISTS_NAV_PATTERNS,
+    PLAYLIST_STEP_TIMEOUT_S,
+    PL_ADD_STATE_JS,
+    PL_CLICK_BY_TEXT_JS,
+    PL_CREATE_STATE_JS,
+    PL_DIALOG_INPUT_COUNT_JS,
+    PL_DIALOG_OPEN_JS,
+    PL_ENSURE_PAGE_JS,
+    PL_FILL_SEARCH_JS,
+    PL_FILL_TITLE_AND_CREATE_JS,
+    PL_PICK_VIDEO_JS,
+    extract_playlist_id,
+)
 
 # ------------------------------------------------------------------ pure helpers
 
@@ -743,6 +762,11 @@ if QT_AVAILABLE:
         pages_found = Signal(list)
         upload_step = Signal(str, str)
         upload_finished = Signal(bool, object)
+        # v1.4.15 — one playlist per video (Business Suite, browser-driven).
+        # Fail-soft: the engine treats every playlist outcome as advisory.
+        playlist_step = Signal(str, str)
+        playlist_create_finished = Signal(object, object, object)  # job_id, playlist_id|None, playlist_url|None
+        playlist_add_finished = Signal(object, object, bool)  # job_id, part_no, ok
 
         # Pages scrape polling: Facebook renders the list with React,
         # often later than the first loadFinished. Poll every 1.5 s
@@ -802,6 +826,13 @@ if QT_AVAILABLE:
             self._shutdown = False
             self._scrape_gen = 0
             self._scrape_attempt = 0
+            # v1.4.15 — playlist ops run strictly one at a time (the
+            # engine can emit several adds at once when a creation
+            # flushes its pending queue). The queue keeps them in
+            # part order; _playlist_busy marks the op now running.
+            self._playlist_queue: list[dict] = []
+            self._playlist_busy = False
+            self._playlist_op: dict | None = None
 
         def shutdown(self) -> None:
             """Tear WebEngine down in the order Chromium requires.
@@ -1321,3 +1352,320 @@ if QT_AVAILABLE:
                 self.upload_step.emit("failed", error)
             self.upload_finished.emit(False, error)
             self._upload = None
+
+        # ------------------------------------------------------------ playlists (v1.4.15)
+        # One playlist per video, via Meta Business Suite in this same
+        # browser (no Graph API). Flow: business.facebook.com →
+        # select Page → Content → Playlists → Create playlist (title =
+        # the video title), then each published part is added to it.
+        # Every step is a text-based poll like the composer hunt, and
+        # EVERY failure ends the op with a finished signal (False /
+        # None) — never an exception, never a stuck queue.
+        def create_playlist(self, page: dict, job_id: str, title: str) -> None:
+            """Queue a playlist creation for a job (fail-soft)."""
+            op = {"kind": "create", "page": page or {}, "job_id": job_id, "title": title}
+            if self.view is None or self._shutdown:
+                self.playlist_create_finished.emit(job_id, None, None)
+                return
+            self._playlist_queue.append(op)
+            self._playlist_next()
+
+        def add_video_to_playlist(
+            self, page: dict, job_id: str, playlist_id: str, part_no: int,
+            video_title: str, video_url: str | None = None,
+            playlist_url: str | None = None, playlist_title: str | None = None,
+        ) -> None:
+            """Queue adding one published part to the job's playlist."""
+            op = {
+                "kind": "add", "page": page or {}, "job_id": job_id,
+                "playlist_id": playlist_id, "part_no": part_no,
+                "video_title": video_title, "video_url": video_url,
+                "playlist_url": playlist_url, "playlist_title": playlist_title,
+            }
+            if self.view is None or self._shutdown:
+                self.playlist_add_finished.emit(job_id, part_no, False)
+                return
+            self._playlist_queue.append(op)
+            self._playlist_next()
+
+        def _playlist_next(self) -> None:
+            """Start the next queued playlist op (one at a time, in order)."""
+            if self._playlist_busy or self._shutdown:
+                return
+            if not self._playlist_queue:
+                self._playlist_op = None
+                return
+            self._playlist_busy = True
+            self._playlist_op = self._playlist_queue.pop(0)
+            try:
+                if self._playlist_op["kind"] == "create":
+                    self._pl_create_start()
+                else:
+                    self._pl_add_start()
+            except Exception as exc:
+                self._playlist_fail(f"playlist step failed: {exc}")
+
+        def _playlist_fail(self, reason: str) -> None:
+            """End the current op as failed and advance the queue."""
+            op = self._playlist_op
+            self._playlist_op = None
+            self._playlist_busy = False
+            if op is None:
+                return
+            self.playlist_step.emit("playlist_failed", reason)
+            if op["kind"] == "create":
+                self.playlist_create_finished.emit(op["job_id"], None, None)
+            else:
+                self.playlist_add_finished.emit(op["job_id"], op["part_no"], False)
+            self._playlist_next()
+
+        def _playlist_done_create(self, playlist_id, playlist_url) -> None:
+            op = self._playlist_op
+            self._playlist_op = None
+            self._playlist_busy = False
+            if op is None:
+                return
+            self.playlist_step.emit("playlist_created", f"Playlist created: {op['title']}")
+            self.playlist_create_finished.emit(op["job_id"], playlist_id, playlist_url)
+            self._playlist_next()
+
+        def _playlist_done_add(self) -> None:
+            op = self._playlist_op
+            self._playlist_op = None
+            self._playlist_busy = False
+            if op is None:
+                return
+            self.playlist_step.emit(
+                "playlist_add", f"Part {op['part_no']} added to playlist"
+            )
+            self.playlist_add_finished.emit(op["job_id"], op["part_no"], True)
+            self._playlist_next()
+
+        # -- create chain --
+        def _pl_create_start(self) -> None:
+            op = self._playlist_op
+            self.playlist_step.emit("create_playlist", f"Creating playlist: {op['title']}")
+            self.view.load(QUrl(BUSINESS_SUITE_HOME_URL))
+            self._poll_js(
+                PL_ENSURE_PAGE_JS % json.dumps((op["page"] or {}).get("name") or ""),
+                lambda r: r in ("ok", "switched"),
+                lambda _r: self._pl_create_after_page(),
+                lambda: self._pl_create_after_page(warned=True),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_create_after_page(self, warned: bool = False) -> None:
+            if warned:
+                self.playlist_step.emit(
+                    "create_playlist",
+                    "Could not confirm the Page in Business Suite — continuing anyway",
+                )
+            self._poll_js(
+                PL_CLICK_BY_TEXT_JS % json.dumps(list(CONTENT_NAV_PATTERNS)),
+                lambda r: bool(r),
+                lambda _r: self._pl_create_playlists_tab(),
+                lambda: self._playlist_fail("Business Suite Content section not found"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_create_playlists_tab(self) -> None:
+            self._poll_js(
+                PL_CLICK_BY_TEXT_JS % json.dumps(list(PLAYLISTS_NAV_PATTERNS)),
+                lambda r: bool(r),
+                lambda _r: self._pl_create_button(),
+                lambda: self._playlist_fail("Business Suite Playlists section not found"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_create_button(self) -> None:
+            self._poll_js(
+                PL_CLICK_BY_TEXT_JS % json.dumps(list(CREATE_PLAYLIST_PATTERNS)),
+                lambda r: bool(r),
+                lambda _r: self._pl_create_dialog(),
+                lambda: self._playlist_fail("Create playlist button not found"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_create_dialog(self) -> None:
+            self._poll_js(
+                PL_DIALOG_INPUT_COUNT_JS,
+                lambda r: isinstance(r, int) and r > 0,
+                lambda _r: self._pl_create_fill(),
+                lambda: self._playlist_fail("Create playlist dialog never opened"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_create_fill(self) -> None:
+            op = self._playlist_op
+            js = PL_FILL_TITLE_AND_CREATE_JS % json.dumps(op["title"])
+
+            def done(n):
+                if not n:
+                    self._playlist_fail("Could not fill the playlist title")
+                    return
+                self._poll_js(
+                    PL_CREATE_STATE_JS,
+                    lambda r: self._pl_create_ready(r),
+                    lambda _r: self._pl_create_success(),
+                    lambda: self._playlist_fail("Playlist creation did not confirm"),
+                    timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+                )
+
+            self._run_js(js, done)
+
+        def _pl_create_ready(self, result) -> bool:
+            try:
+                state = json.loads(result or "{}")
+            except Exception:
+                return False
+            if state.get("created"):
+                return True
+            url = state.get("url") or ""
+            return bool(extract_playlist_id(url)) and "playlist" in url.lower()
+
+        def _pl_create_success(self) -> None:
+            op = self._playlist_op
+            try:
+                url = self.view.url().toString()
+            except Exception:
+                url = ""
+            pid = extract_playlist_id(url)
+            if pid and "playlist" in url.lower():
+                self._playlist_done_create(pid, url)
+            elif pid:
+                self._playlist_done_create(pid, None)
+            else:
+                # Created, but the id is not readable from the URL —
+                # the playlist is still findable by title in the
+                # Playlists list, so store a title key instead.
+                self._playlist_done_create(f"title:{op['title']}", None)
+
+        # -- add chain --
+        def _pl_add_start(self) -> None:
+            op = self._playlist_op
+            self.playlist_step.emit(
+                "add_to_playlist", f"Adding Part {op['part_no']} to playlist"
+            )
+            if op.get("playlist_url"):
+                self.view.load(QUrl(op["playlist_url"]))
+                self._pl_add_button()
+                return
+            # No direct URL (id came from a title key, or the URL was
+            # never readable): go through the Playlists list and open
+            # the playlist by its title.
+            self.view.load(QUrl(BUSINESS_SUITE_HOME_URL))
+            self._poll_js(
+                PL_ENSURE_PAGE_JS % json.dumps((op["page"] or {}).get("name") or ""),
+                lambda r: r in ("ok", "switched"),
+                lambda _r: self._pl_add_nav(),
+                lambda: self._pl_add_nav(),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_nav(self) -> None:
+            self._poll_js(
+                PL_CLICK_BY_TEXT_JS % json.dumps(list(CONTENT_NAV_PATTERNS)),
+                lambda r: bool(r),
+                lambda _r: self._pl_add_playlists_tab(),
+                lambda: self._playlist_fail("Business Suite Content section not found"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_playlists_tab(self) -> None:
+            self._poll_js(
+                PL_CLICK_BY_TEXT_JS % json.dumps(list(PLAYLISTS_NAV_PATTERNS)),
+                lambda r: bool(r),
+                lambda _r: self._pl_add_open_by_title(),
+                lambda: self._playlist_fail("Business Suite Playlists section not found"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_open_by_title(self) -> None:
+            op = self._playlist_op
+            title = (op.get("playlist_title") or "").strip()
+            if not title:
+                self._playlist_fail("No playlist title to find it by")
+                return
+            self._poll_js(
+                PL_CLICK_BY_TEXT_JS % json.dumps([re.escape(title)]),
+                lambda r: bool(r),
+                lambda _r: self._pl_add_button(),
+                lambda: self._playlist_fail("Playlist not found in the Playlists list"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_button(self) -> None:
+            self._poll_js(
+                PL_CLICK_BY_TEXT_JS % json.dumps(list(ADD_VIDEOS_PATTERNS)),
+                lambda r: bool(r),
+                lambda _r: self._pl_add_dialog(),
+                lambda: self._playlist_fail("Add videos button not found"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_dialog(self) -> None:
+            self._poll_js(
+                PL_DIALOG_OPEN_JS,
+                lambda r: bool(r),
+                lambda _r: self._pl_add_search(),
+                lambda: self._playlist_fail("Add videos dialog never opened"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_search(self) -> None:
+            op = self._playlist_op
+            # Prefer the published URL (exact), fall back to the part title.
+            query = (op.get("video_url") or "").strip() or (op.get("video_title") or "")[:40]
+            if not query:
+                self._playlist_fail("Nothing to search for — no video URL or title")
+                return
+            js = PL_FILL_SEARCH_JS % json.dumps(query)
+
+            def done(n):
+                if not n:
+                    # No search box: the dialog may already list the
+                    # videos — try picking by title straight away.
+                    self._pl_add_pick()
+                    return
+                self._pl_add_pick()
+
+            self._run_js(js, done)
+
+        def _pl_add_pick(self) -> None:
+            op = self._playlist_op
+            title = (op.get("video_title") or "")[:40]
+            if not title:
+                self._playlist_fail("No video title to pick from the list")
+                return
+            self._poll_js(
+                PL_PICK_VIDEO_JS % json.dumps(title),
+                lambda r: r == 1,
+                lambda _r: self._pl_add_confirm(),
+                lambda: self._playlist_fail("Video not found in the add-videos list"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_confirm(self) -> None:
+            self._poll_js(
+                PL_CLICK_BY_TEXT_JS % json.dumps(list(ADD_CONFIRM_PATTERNS)),
+                lambda r: bool(r),
+                lambda _r: self._pl_add_wait_done(),
+                lambda: self._playlist_fail("Add confirmation button not found"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_wait_done(self) -> None:
+            self._poll_js(
+                PL_ADD_STATE_JS,
+                lambda r: self._pl_add_is_done(r),
+                lambda _r: self._playlist_done_add(),
+                lambda: self._playlist_fail("Adding the video did not confirm"),
+                timeout_s=PLAYLIST_STEP_TIMEOUT_S,
+            )
+
+        def _pl_add_is_done(self, result) -> bool:
+            try:
+                state = json.loads(result or "{}")
+            except Exception:
+                return False
+            return bool(state.get("added")) or not state.get("dialog_open", True)

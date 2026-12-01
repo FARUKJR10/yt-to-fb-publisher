@@ -34,6 +34,7 @@ from config import (
 from cleanup import delete_files, plan_cleanup
 from crashlog import log_event
 from downloader import download_video, normalize_video_url
+from playlist import playlist_title_for_job
 from ffmpeg_cmd import (
     build_cut_command,
     build_thumbnail_command,
@@ -79,6 +80,8 @@ class Part:
     published_url: str | None = None
     error: str | None = None
     attempts: int = 0  # upload attempts used (v1.4.3: max MAX_UPLOAD_ATTEMPTS)
+    # v1.4.15: True once this part was added to the job's playlist.
+    playlist_added: bool = False
     # Live progress (runtime only): 0-100 within the current stage.
     progress: int = 0
     stage: str = ""  # download|cut|upload — what `progress` measures
@@ -92,7 +95,7 @@ class Part:
         for k in (
             "file", "thumb", "title", "description", "hashtags",
             "status", "scheduled_at", "published_url", "error",
-            "progress", "stage", "attempts",
+            "progress", "stage", "attempts", "playlist_added",
         ):
             if k in d:
                 data[k] = d[k]
@@ -116,6 +119,12 @@ class Job:
     created_at: str = ""
     error: str | None = None
     download_pct: int = 0  # live download progress, 0-100
+    # v1.4.15 — one playlist per video: the Business Suite playlist
+    # this job's parts go into (title = the video title). Stored in
+    # state so a restart resumes it instead of creating a duplicate.
+    playlist_id: str | None = None
+    playlist_url: str | None = None
+    playlist_error: str | None = None  # last playlist failure, if any
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -264,6 +273,13 @@ if QT_AVAILABLE:
         overall_changed = Signal(str, int, str)  # job_id, pct, label
         log_entry = Signal(str, object, str, str, object, object)  # job, part, status, detail, url, err
         request_upload = Signal(object, object)  # page dict, part dict
+        # v1.4.15 — one playlist per video. Fire-and-forget: the
+        # engine never waits for a playlist result (a slow Business
+        # Suite page must never stall uploads); the browser answers
+        # via deliver_playlist_create / deliver_playlist_add, and
+        # every failure is advisory only — the part stays published.
+        request_playlist_create = Signal(object, object)  # page dict, {job_id, title}
+        request_playlist_add = Signal(object, object)  # page dict, {job_id, part_no, title, url, playlist_id, playlist_url, playlist_title}
         engine_idle = Signal()
 
         def __init__(
@@ -299,6 +315,13 @@ if QT_AVAILABLE:
             self._selected_page: dict | None = None
             self._uploading_job: Job | None = None
             self._uploading_part_no: int | None = None
+            # v1.4.15 — playlist bookkeeping. RLock (not Lock): the
+            # deliver slots run on the GUI thread in production but
+            # synchronously inside emit() in tests, so the same
+            # thread re-enters these methods while holding the lock.
+            self._playlist_lock = threading.RLock()
+            self._playlist_creating: set[str] = set()  # job ids with a create in flight
+            self._playlist_pending: dict[str, list[dict]] = {}  # job id -> adds waiting for the playlist
 
         # ------------------------------------------------------------ public API
         def set_page(self, page: dict | None) -> None:
@@ -369,6 +392,189 @@ if QT_AVAILABLE:
             """Slot: called (GUI thread) when the browser finishes a part."""
             self._upload_result = (ok, url_or_error)
             self._upload_event.set()
+
+        # ------------------------------------------------------------ playlist (v1.4.15)
+        # One playlist per video: the first published part triggers
+        # creation (title = the video title); every published part is
+        # then added to it, in part order. FAIL-SOFT throughout: a
+        # playlist failure is logged + reported, never touches a part
+        # or job status, and creation is retried on the next publish.
+        def _playlist_page(self) -> dict | None:
+            return self._selected_page or self.state.selected_page
+
+        def reset_playlist_state(self) -> None:
+            """Clear in-flight playlist creation flags (browser recreated).
+
+            Called when the browser window was closed and recreated:
+            any playlist op that was running in the dead window will
+            never answer, so without this the job would never retry
+            creating its playlist. Pending adds stay queued — they
+            flush when the next creation succeeds.
+            """
+            with self._playlist_lock:
+                self._playlist_creating.clear()
+
+        def _playlist_after_publish(self, job: Job, part: Part, published_url: str | None) -> None:
+            """Queue a published part for the job's playlist (fail-soft).
+
+            Called after a part is confirmed published. Never raises:
+            anything unexpected here is logged and the upload result
+            stands exactly as it was.
+            """
+            try:
+                with self._playlist_lock:
+                    entry = {
+                        "part_no": part.no,
+                        "title": part.title,
+                        "url": published_url,
+                    }
+                    if job.playlist_id:
+                        self._emit_playlist_add(job, entry)
+                        return
+                    self._playlist_pending.setdefault(job.id, []).append(entry)
+                    if job.id in self._playlist_creating:
+                        return  # create already running; delivery flushes this
+                    self._playlist_creating.add(job.id)
+                    self.request_playlist_create.emit(
+                        self._playlist_page(),
+                        {
+                            "job_id": job.id,
+                            "title": playlist_title_for_job(job.title),
+                        },
+                    )
+            except Exception as exc:  # noqa: BLE001 — playlist must never break uploads
+                log_event(f"job {job.id[:8]}: playlist step failed (non-fatal) — {exc}")
+
+        def _emit_playlist_add(self, job: Job, entry: dict) -> None:
+            """Ask the browser to add one published part to the playlist."""
+            try:
+                self.request_playlist_add.emit(
+                    self._playlist_page(),
+                    {
+                        "job_id": job.id,
+                        "part_no": entry["part_no"],
+                        "title": entry["title"],
+                        "url": entry.get("url"),
+                        "playlist_id": job.playlist_id,
+                        "playlist_url": job.playlist_url,
+                        "playlist_title": playlist_title_for_job(job.title),
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001 — advisory only
+                log_event(
+                    f"job {job.id[:8]}: playlist add request failed "
+                    f"(non-fatal) — {exc}"
+                )
+
+        def _flush_playlist_pending(self, job: Job) -> None:
+            """Send every queued add for a job, in part order."""
+            pending = self._playlist_pending.pop(job.id, [])
+            for entry in pending:
+                self._emit_playlist_add(job, entry)
+
+        def deliver_playlist_create(self, job_id, playlist_id, playlist_url=None) -> None:
+            """Slot: the browser finished creating the playlist.
+
+            ``playlist_id`` None means creation failed — the job
+            continues, the parts stay published, and the next
+            published part retries the creation.
+            """
+            try:
+                with self._playlist_lock:
+                    job = next((j for j in self.jobs if j.id == job_id), None)
+                    self._playlist_creating.discard(job_id)
+                    if job is None:
+                        return
+                    if playlist_id:
+                        job.playlist_id = playlist_id
+                        job.playlist_url = playlist_url
+                        job.playlist_error = None
+                        self._log(
+                            job, None, "playlist",
+                            f"Playlist created: {playlist_title_for_job(job.title)}",
+                            url=playlist_url,
+                        )
+                        log_event(f"job {job.id[:8]}: playlist created — {playlist_id}")
+                        self._save(job)
+                        self._flush_playlist_pending(job)
+                    else:
+                        job.playlist_error = "Playlist could not be created"
+                        self._log(
+                            job, None, "playlist",
+                            "Playlist could not be created — will retry "
+                            "when the next part publishes",
+                            error="playlist create failed",
+                        )
+                        log_event(
+                            f"job {job.id[:8]}: playlist creation failed "
+                            "— will retry on next part"
+                        )
+                        self._save(job)
+            except Exception as exc:  # noqa: BLE001 — never break the engine
+                log_event(f"playlist create delivery failed (non-fatal) — {exc}")
+
+        def deliver_playlist_add(self, job_id, part_no, ok) -> None:
+            """Slot: the browser finished adding one part to the playlist.
+
+            A failed add changes nothing: the part stays published,
+            the job continues, and the failure is only logged.
+            """
+            try:
+                with self._playlist_lock:
+                    job = next((j for j in self.jobs if j.id == job_id), None)
+                    if job is None:
+                        return
+                    part = next((p for p in job.parts if p.no == part_no), None)
+                    if ok:
+                        if part is not None:
+                            part.playlist_added = True
+                        self._log(
+                            job, part_no, "playlist",
+                            f"Part {part_no} added to playlist",
+                        )
+                        self._save(job)
+                    else:
+                        self._log(
+                            job, part_no, "playlist",
+                            f"Could not add Part {part_no} to playlist "
+                            "— video stays published",
+                            error="playlist add failed",
+                        )
+                        log_event(
+                            f"job {job.id[:8]}: could not add Part "
+                            f"{part_no} to playlist (non-fatal)"
+                        )
+            except Exception as exc:  # noqa: BLE001 — never break the engine
+                log_event(f"playlist add delivery failed (non-fatal) — {exc}")
+
+        def _playlist_resume(self, job: Job) -> None:
+            """Re-attach already-published parts after a restart.
+
+            Parts that published before the app closed but were never
+            added to the playlist (creation failed, or the app closed
+            mid-add) are queued again. When the playlist already
+            exists they are sent at once; otherwise they wait for the
+            next creation — the next newly published part triggers it.
+            Never raises.
+            """
+            try:
+                with self._playlist_lock:
+                    pending = [
+                        {
+                            "part_no": p.no,
+                            "title": p.title,
+                            "url": p.published_url,
+                        }
+                        for p in job.parts
+                        if p.status == "scheduled" and not p.playlist_added
+                    ]
+                    if not pending:
+                        return
+                    self._playlist_pending.setdefault(job.id, []).extend(pending)
+                    if job.playlist_id:
+                        self._flush_playlist_pending(job)
+            except Exception as exc:  # noqa: BLE001 — advisory only
+                log_event(f"job {job.id[:8]}: playlist resume failed (non-fatal) — {exc}")
 
         def stop(self) -> None:
             self._stop.set()
@@ -643,6 +849,10 @@ if QT_AVAILABLE:
             if not page:
                 raise RuntimeError("No Facebook Page selected — pick a Page first")
             self._selected_page = page
+            # v1.4.15 — resume the playlist: already-published parts
+            # that were never added get queued again (no duplicate
+            # playlist is ever created — the stored id is reused).
+            self._playlist_resume(job)
             for part in job.parts:
                 if self._stop.is_set():
                     return
@@ -663,6 +873,18 @@ if QT_AVAILABLE:
             else:
                 job.status = "done_with_errors"
                 self._log(job, None, "done_with_errors", "Job finished with failed parts (files kept for retry)")
+            # v1.4.15 — if parts published but the playlist never got
+            # created (and no creation is still in flight), say so
+            # plainly: the parts are published, there is just no
+            # playlist. The job still completes normally.
+            published = [p for p in job.parts if p.status == "scheduled"]
+            if published and not job.playlist_id and job.id not in self._playlist_creating:
+                self._log(
+                    job, None, "playlist",
+                    "Playlist could not be created for this video "
+                    "— parts are published, no playlist",
+                    error="playlist not created",
+                )
             self._save(job)
 
         def _attempt_upload(self, job: Job, part: Part) -> bool:
@@ -696,6 +918,7 @@ if QT_AVAILABLE:
             self._uploading_part_no = None
             if ok:
                 part.status = "scheduled"
+                part.published_url = result
                 part.progress = 100
                 self._emit_progress(job, part.no, "upload", 100)
                 self._log(
@@ -714,6 +937,10 @@ if QT_AVAILABLE:
                 # File is KEPT for retry — never deleted on failure.
             self.part_changed.emit(job.id, part.no)
             self._save(job)
+            if ok:
+                # v1.4.15 — one playlist per video. Fail-soft: this
+                # never changes the upload result above.
+                self._playlist_after_publish(job, part, result)
             return ok
 
         def _retry_failed_parts(self, job: Job) -> int:
