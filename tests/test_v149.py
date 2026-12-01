@@ -39,7 +39,7 @@ from uploader import (
 
 
 def test_version_is_1_4_12():
-    assert VERSION == "1.4.13"
+    assert VERSION == "1.4.14"
     assert config.SLOT_WAIT_POLL_S == 30
 
 
