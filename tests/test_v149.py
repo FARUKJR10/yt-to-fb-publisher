@@ -38,8 +38,8 @@ from uploader import (
 # ------------------------------------------------------------------ version
 
 
-def test_version_is_1_4_11():
-    assert VERSION == "1.4.11"
+def test_version_is_1_4_12():
+    assert VERSION == "1.4.12"
     assert config.SLOT_WAIT_POLL_S == 30
 
 

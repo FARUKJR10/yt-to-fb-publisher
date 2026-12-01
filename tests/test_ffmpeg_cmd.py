@@ -2,8 +2,10 @@
 
 from ffmpeg_cmd import (
     build_cut_command,
+    build_frame_command,
     build_thumbnail_command,
     crop_filter,
+    extract_frame,
     thumbnail_filter,
     vertical_filter,
 )
@@ -73,3 +75,35 @@ def test_thumbnail_command_overlays_part_n():
 def test_thumbnail_filter_has_drawtext():
     assert "drawtext" in thumbnail_filter(3)
     assert "Part 3" in thumbnail_filter(3)
+
+
+# ------------------------------------------------------------------ v1.4.12 frame extraction
+
+
+def test_frame_command_shape():
+    cmd = build_frame_command("in.mp4", 10, "frame.png")
+    assert cmd[0] == "ffmpeg"
+    assert cmd[cmd.index("-ss") + 1] == "10.000"
+    assert "-i" in cmd and cmd[cmd.index("-i") + 1] == "in.mp4"
+    assert "-frames:v" in cmd and cmd[cmd.index("-frames:v") + 1] == "1"
+    assert cmd[-1] == "frame.png"
+
+
+def test_extract_frame_uses_runner(tmp_path):
+    from types import SimpleNamespace
+
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"fake")
+    out = tmp_path / "frame.png"
+
+    def fake_ok(cmd):
+        out.write_bytes(b"png")
+        return SimpleNamespace(returncode=0)
+
+    assert extract_frame(src, 10.0, out, runner=fake_ok) is True
+    assert out.is_file()
+
+    def fake_fail(cmd):
+        return SimpleNamespace(returncode=1)
+
+    assert extract_frame(src, 10.0, tmp_path / "f2.png", runner=fake_fail) is False
