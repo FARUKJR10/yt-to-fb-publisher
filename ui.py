@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 from app_restart import spawn_restart_instance
 from crashlog import crash_log_path, log_event, rotate_crash_log
-from ffmpeg_cmd import grade_thumbnail, run_ffmpeg_with_progress
+from ffmpeg_cmd import extract_frame, grade_thumbnail, run_ffmpeg_with_progress
 from config import (
     APP_NAME,
     CACHE_DIR,
@@ -469,6 +469,12 @@ class MainWindow(QMainWindow):
         # guards against stale async grades (switch LUT twice quickly).
         self._thumb_img: QImage | None = None
         self._thumb_token = 0
+        # Local preview (v1.4.12): a REAL frame extracted from the
+        # downloaded video — the preferred poster source (it shows the
+        # actual video, not the YouTube thumbnail). _preview_local_file
+        # guards the one-time arming in _maybe_arm_local_preview.
+        self._frame_img: QImage | None = None
+        self._preview_local_file: str | None = None
         self._build_ui()
         self._refresh_page_pill()
         self._refresh_statusbar()
@@ -488,8 +494,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ UI construction
     def closeEvent(self, event):  # noqa: N802
         log_event("main window closing")
-        # Stop the preview player first (hides its WebEngine view and
-        # stops its poller) before the window is torn down.
+        # Stop the preview player first (hides its video widget and
+        # stops playback) before the window is torn down.
         if hasattr(self, "preview"):
             self.preview.stop()
         # Let any in-flight link-info/thumbnail fetch finish first so
@@ -607,8 +613,9 @@ class MainWindow(QMainWindow):
         link_row.addWidget(self.continue_btn)
         lay.addLayout(link_row)
 
-        # preview row: 9:16 frame (thumbnail poster + Play overlay that
-        # plays the YouTube video inside the frame) + frame selection
+        # preview row: 9:16 frame (still poster + Play overlay that
+        # plays the DOWNLOADED video inside the frame, v1.4.12) +
+        # frame selection
         prev = QHBoxLayout()
         prev.setSpacing(16)
         self.preview = PreviewPane(card)
@@ -643,7 +650,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(prev)
 
         # seek row for the preview player: real position / duration from
-        # the embedded player; drag to jump. Disabled until a video plays.
+        # the local player; drag to jump. Disabled until a video plays.
         seek_row = QHBoxLayout()
         seek_row.setSpacing(10)
         self.preview_seek = QSlider(Qt.Orientation.Horizontal)
@@ -655,7 +662,9 @@ class MainWindow(QMainWindow):
         self.preview_time.setObjectName("sub")
         seek_row.addWidget(self.preview_time)
         lay.addLayout(seek_row)
-        self.preview_hint = QLabel("Press ▶ on the preview to watch the video in 9:16.")
+        self.preview_hint = QLabel(
+            "Preview plays after the download — press START AUTO UPLOAD."
+        )
         self.preview_hint.setObjectName("sub")
         self.preview_hint.setWordWrap(True)
         lay.addWidget(self.preview_hint)
@@ -876,13 +885,18 @@ class MainWindow(QMainWindow):
         self.vmeta.setText(
             f"{format_duration(info.get('duration', 0))} • 1080p • High quality"
         )
-        # Arm the preview player: the Play button now plays this video
-        # inside the 9:16 frame (embedded YouTube — no download needed).
+        # Arm the preview player: the Play button plays the DOWNLOADED
+        # video inside the 9:16 frame (local playback, v1.4.12 — the
+        # old YouTube embed could not play H.264 at all). Play stays
+        # disabled until the download lands; _maybe_arm_local_preview
+        # enables it from the job_changed signal.
         vid = info.get("id") or info.get("video_id") or extract_video_id(
             info.get("webpage_url") or self.link_edit.text().strip()
         )
         self.preview.set_video(vid, info.get("duration", 0))
-        self.preview_hint.setText("Press ▶ on the preview to watch the video in 9:16.")
+        self.preview_hint.setText(
+            "Preview plays after the download — press START AUTO UPLOAD."
+        )
         thumb = info.get("thumbnail", "")
         if thumb:
             run_async(lambda: self._fetch_thumb(thumb), self._on_thumb)
@@ -1006,15 +1020,24 @@ class MainWindow(QMainWindow):
         self._update_lut_hint()
         self._refresh_preview_thumb()
 
+    def _poster_img(self) -> QImage | None:
+        """Current poster source: the real extracted frame first (v1.4.12),
+        else the YouTube thumbnail. Both are ungraded originals, so LUT
+        grading always re-grades from a clean source."""
+        if self._frame_img is not None and not self._frame_img.isNull():
+            return self._frame_img
+        return self._thumb_img
+
     def _refresh_preview_thumb(self) -> None:
         """Show the (possibly LUT-graded) thumbnail in the preview pane.
 
-        No thumbnail yet -> nothing to do; the thumb is (re)graded
-        when it arrives in _on_thumb. With no LUT the original is
-        shown; with a LUT the thumbnail is graded with ffmpeg (the
-        exact same lut3d the cut uses — WYSIWYG) off the GUI thread.
+        No poster yet -> nothing to do; the poster is (re)graded
+        when it arrives in _on_thumb / _on_preview_frame. With no LUT
+        the original is shown; with a LUT the poster is graded with
+        ffmpeg (the exact same lut3d the cut uses — WYSIWYG) off the
+        GUI thread.
         """
-        img = self._thumb_img
+        img = self._poster_img()
         if img is None or img.isNull():
             return
         lut_path = resolve_lut(self.state.lut, self.state.lut_custom_path)
@@ -1066,8 +1089,9 @@ class MainWindow(QMainWindow):
             return  # stale — a newer LUT was picked meanwhile
         if error or img is None or img.isNull():
             log_event(f"LUT preview grade FAILED: {error}")
-            if self._thumb_img is not None:
-                self.preview.set_thumbnail(self._thumb_img)
+            poster = self._poster_img()
+            if poster is not None:
+                self.preview.set_thumbnail(poster)
             self.preview_hint.setText(
                 "LUT preview failed — the video will still be graded at cut time."
             )
@@ -1104,6 +1128,58 @@ class MainWindow(QMainWindow):
         if self.preview_seek.isSliderDown():
             self.preview.seek(float(value))
 
+    def _maybe_arm_local_preview(self, job) -> None:
+        """Arm the local preview once the video is downloaded (v1.4.12).
+
+        Hands the downloaded file to the pane (Play can now play it
+        in-pane) and extracts a real frame for the poster. Runs once
+        per file — _preview_local_file guards it, so every job_changed
+        tick doesn't redo the work. A restored job whose file is
+        already on disk arms the same way when its job runs.
+        """
+        src = getattr(job, "source_file", "") or ""
+        if not src or src == self._preview_local_file:
+            return
+        if not Path(src).is_file():
+            return
+        if self._current_job is None or job.id != self._current_job.id:
+            return
+        self._preview_local_file = src
+        self.preview.set_local_file(src)
+        self.preview_hint.setText("Press ▶ on the preview to watch the video in 9:16.")
+        out = str(CACHE_DIR / "preview_frame.png")
+        run_async(
+            lambda: self._extract_preview_frame(src, out),
+            lambda result, error: self._on_preview_frame(result, error),
+        )
+
+    @staticmethod
+    def _extract_preview_frame(src: str, out: str):
+        """Worker-thread step: extract one frame, return it as a QImage.
+
+        Tries 10 s first (past any black intro frame); a video shorter
+        than that falls back to 1 s. Returns None when ffmpeg fails
+        both times — the thumbnail poster stays. QImage is
+        thread-safe; only QPixmap is GUI-thread-only, and that
+        conversion happens in the callback.
+        """
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        except Exception:  # noqa: BLE001 - extraction will fail below
+            pass
+        if extract_frame(src, 10.0, out) or extract_frame(src, 1.0, out):
+            img = QImage()
+            if img.load(out):
+                return img
+        return None
+
+    def _on_preview_frame(self, img, error):
+        if error or img is None or img.isNull():
+            log_event(f"preview frame extract FAILED: {error}")
+            return  # thumbnail poster stays
+        self._frame_img = img
+        self._refresh_preview_thumb()
+
     # ------------------------------------------------------------ start / engine
     def _on_start(self):
         url = self.link_edit.text().strip()
@@ -1130,6 +1206,7 @@ class MainWindow(QMainWindow):
             self._current_job = existing
             self._rebuild_queue()
             self.report_box.append("This link is already downloading.")
+            self._maybe_arm_local_preview(existing)
             self._refresh_statusbar()
             return
         lut_path = resolve_lut(self.state.lut, self.state.lut_custom_path)
@@ -1379,6 +1456,7 @@ class MainWindow(QMainWindow):
             self._current_job = job
         self._rebuild_queue()
         self._refresh_statusbar()
+        self._maybe_arm_local_preview(job)
 
     @Slot(str, int)
     def _on_part_changed(self, job_id, part_no):
