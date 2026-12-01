@@ -1,30 +1,36 @@
-"""v1.2 — preview playback: the preview pane must PLAY the video.
+"""v1.4.12 — local preview: the preview pane is fully local.
 
-v1.0/v1.1 showed only a static 9:16 thumbnail in the preview pane;
-the owner reported "PREVIEW TE VIDEO PLAY HOSSE NA". v1.2 embeds the
-YouTube player (Qt WebEngine) inside the 9:16 frame so Play works
-right after Paste/Continue — no download needed first. The Left/Center/
-Right crop is applied live by shifting the 16:9 player inside the frame.
+v1.2–v1.4.11 embedded the YouTube player (Qt WebEngine IFrame API)
+inside the 9:16 frame. The shipped Qt WebEngine has NO H.264/AAC
+(proven by a real codec probe), so H.264-only videos — the owner's
+Hindi drama — fired IFrame error 5 and the pane showed "Playback
+error" forever. v1.4.12 drops the embed: the poster is a still frame
+(YouTube thumbnail, then a real ffmpeg-extracted frame once the video
+is downloaded), sliced to the 9:16 crop; Play plays the downloaded
+file in-pane via QMediaPlayer/QVideoWidget.
 
-The real QWebEngineView is created lazily on the first Play press and
-never in tests: a FakeEmbedView records the HTML/JS instead.
+The real QMediaPlayer is never created in tests: a FakeMediaPlayer
+records calls and emits the same signals instead.
 """
 
+import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
 import config
 import downloader
-import preview_player as pp
 import ui as ui_mod
+from ffmpeg_cmd import ffmpeg_exe
 from preview_player import (
     CROP_OFFSETS,
     PreviewPane,
-    build_embed_html,
+    crop_frame_image,
     extract_video_id,
     format_time,
 )
@@ -55,35 +61,45 @@ def pump(seconds=2.0):
     QApplication.processEvents()
 
 
-# ------------------------------------------------------------------ fake view
+# ------------------------------------------------------------------ fake media
 
 
-class FakeEmbedView:
-    """Test double for _EmbedView: records HTML/JS, answers state polls."""
+class FakeMediaPlayer(QObject):
+    """Test double for _LocalMediaPlayer: same signals + methods."""
+
+    positionChanged = Signal(int)
+    durationChanged = Signal(int)
+    errorOccurred = Signal(object, str)
 
     def __init__(self, parent=None):
-        self.widget = QWidget(parent)
-        self.widget.setFixedSize(100, 178)
-        self.loaded_html = None
-        self.js_calls: list[str] = []
-        # Canned answer to window.__previewState().
-        self.state_result = {"state": 1, "time": 10.0, "duration": 4320.0, "error": 0}
+        super().__init__(parent)
+        self.video = QWidget(parent)
+        self.video.setFixedSize(316, 178)
+        self.source = None
+        self.calls: list[str] = []
+        self.position_ms = 0
 
-    def load_html(self, html: str) -> None:
-        self.loaded_html = html
+    def set_source(self, path):
+        self.source = path
+        self.calls.append(f"set_source:{path}")
 
-    def run_js(self, code: str, callback=None) -> None:
-        self.js_calls.append(code)
-        if callback is not None:
-            if "__previewState" in code:
-                callback(dict(self.state_result))
-            else:
-                callback(None)
+    def play(self):
+        self.calls.append("play")
+
+    def pause(self):
+        self.calls.append("pause")
+
+    def stop(self):
+        self.calls.append("stop")
+
+    def set_position(self, ms):
+        self.position_ms = int(ms)
+        self.calls.append(f"set_position:{int(ms)}")
 
 
 @pytest.fixture()
 def pane(qapp):
-    p = PreviewPane(view_factory=lambda parent: FakeEmbedView(parent))
+    p = PreviewPane(media_factory=lambda parent: FakeMediaPlayer(parent))
     p.show()
     QApplication.processEvents()
     yield p
@@ -92,7 +108,44 @@ def pane(qapp):
     QApplication.processEvents()
 
 
-# ------------------------------------------------------------------ id / html
+def banded_image():
+    """316x178 image: left=red, middle=green, right=blue.
+
+    Slicing it with crop_frame_image must pick the matching band, so
+    crop tests can assert on pixel colours instead of geometry.
+    """
+    img = QImage(316, 178, QImage.Format_RGB32)
+    p = QPainter(img)
+    p.fillRect(0, 0, 106, 178, QColor("red"))
+    p.fillRect(106, 0, 105, 178, QColor("green"))
+    p.fillRect(211, 0, 105, 178, QColor("blue"))
+    p.end()
+    return img
+
+
+def make_test_video(path: Path, duration_s: int = 12) -> Path:
+    """A small H.264 test video (testsrc) — the format the embed
+    could not play. Skips when ffmpeg cannot make it."""
+    cmd = [
+        ffmpeg_exe(), "-y",
+        "-f", "lavfi", "-i",
+        f"testsrc=duration={duration_s}:size=320x180:rate=10",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not path.is_file():
+        pytest.skip(f"ffmpeg test video failed: {res.stderr[-300:]}")
+    return path
+
+
+def poster_pixel(pane, x=50, y=89):
+    """Colour of the displayed poster at (x, y), as a hex string."""
+    pix = pane.thumb_label.pixmap()
+    assert pix is not None and not pix.isNull()
+    return pix.toImage().pixelColor(x, y).name()
+
+
+# ------------------------------------------------------------------ id / crop / time
 
 
 @pytest.mark.parametrize(
@@ -122,17 +175,20 @@ def test_crop_offsets():
     assert CROP_OFFSETS == {"left": 0, "center": -108, "right": -216}
 
 
-@pytest.mark.parametrize("crop,offset", [("left", 0), ("center", -108), ("right", -216)])
-def test_embed_html_crops_and_autoplays(crop, offset):
-    html = build_embed_html("abc123XYZ12", crop)
-    assert "abc123XYZ12" in html
-    assert "autoplay:1" in html
-    assert "iframe_api" in html
-    assert f"left:{offset}px" in html
-    assert "316px" in html and "178px" in html
-    assert "__previewState" in html
-    assert "__previewSeek" in html
-    assert "__previewCrop" in html
+@pytest.mark.parametrize(
+    "pos,expected",
+    [("left", "#ff0000"), ("center", "#008000"), ("right", "#0000ff")],
+)
+def test_crop_frame_image_slices(pos, expected):
+    cropped = crop_frame_image(banded_image(), pos)
+    assert cropped.size().width() == 100
+    assert cropped.size().height() == 178
+    assert cropped.pixelColor(50, 89).name() == expected
+
+
+def test_crop_frame_image_passthrough_on_bad_input():
+    assert crop_frame_image(None, "left") is None
+    assert crop_frame_image(QImage(), "left").isNull()
 
 
 @pytest.mark.parametrize(
@@ -143,8 +199,8 @@ def test_format_time(seconds, expected):
     assert format_time(seconds) == expected
 
 
-def test_version_is_1_4_11():
-    assert config.VERSION == "1.4.11"
+def test_version_is_1_4_12():
+    assert config.VERSION == "1.4.12"
 
 
 # ------------------------------------------------------------------ pane states
@@ -154,14 +210,16 @@ def test_play_disabled_before_any_video(pane):
     assert pane.video_id is None
     assert not pane.play_btn.isEnabled()
     assert "Paste" in pane.play_btn.toolTip()
-    assert pane._view is None, "no WebEngine view before first Play"
+    assert pane._media is None, "no media player before first Play"
 
 
-def test_set_video_enables_play_without_creating_a_view(pane):
+def test_set_video_disables_play_until_download(pane):
+    # v1.4.12: the old embed promised "play before download" and could
+    # never keep it for H.264. Play stays disabled until the file lands.
     pane.set_video("abc123XYZ12", 4320)
-    assert pane.play_btn.isEnabled()
-    assert pane.play_btn.toolTip() == "Play preview in 9:16"
-    assert pane._view is None, "view stays lazy until Play is pressed"
+    assert pane.play_btn.isEnabled() is False
+    assert "after the download" in pane.play_btn.toolTip()
+    assert pane._media is None, "no player created just by loading info"
 
 
 def test_set_video_none_disables_play(pane):
@@ -170,158 +228,246 @@ def test_set_video_none_disables_play(pane):
     assert not pane.play_btn.isEnabled()
 
 
-def test_play_loads_embed_and_toggles_to_pause(pane):
+def test_set_local_file_enables_play(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
+    assert not pane.play_btn.isEnabled()
+    pane.set_local_file(str(video))
+    assert pane.local_file == str(video)
+    assert pane.play_btn.isEnabled()
+    assert pane.play_btn.toolTip() == "Play preview in 9:16"
+
+
+def test_set_local_file_missing_file_stays_disabled(pane):
+    pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file("/nonexistent/video.mp4")
+    assert not pane.play_btn.isEnabled()
+    assert "deleted" in pane.play_btn.toolTip()
+
+
+def test_play_plays_local_file(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
+    pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
     pane.play_btn.click()
     QApplication.processEvents()
-    assert pane._view is not None
-    assert pane._view.loaded_html is not None
-    assert "abc123XYZ12" in pane._view.loaded_html
-    assert "left:-108px" in pane._view.loaded_html  # default crop: center
+    assert pane._media is not None
+    assert pane._media.source == str(video)
+    assert "play" in pane._media.calls
     assert pane.is_playing
     assert pane.play_btn.text() == "❚❚"
-    assert pane._view.widget.isVisible()
+    assert pane._media.video.isVisible()
+    # centre crop: the 316 px video sits at x=-108 inside the frame.
+    assert pane._media.video.geometry().x() == -108
 
 
-def test_pause_calls_js_and_toggles_back(pane):
+def test_pause_calls_media_and_toggles_back(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
     pane.play_btn.click()
     QApplication.processEvents()
     pane.play_btn.click()  # now Pause
     QApplication.processEvents()
     assert not pane.is_playing
     assert pane.play_btn.text() == "▶"
-    assert any("__previewPause" in c for c in pane._view.js_calls)
+    assert "pause" in pane._media.calls
 
 
-def test_second_play_resumes_without_reload(pane):
+def test_second_play_resumes_without_recreating_media(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
     pane.play_btn.click()
     QApplication.processEvents()
+    media = pane._media
     pane.pause()
-    first_html = pane._view.loaded_html
     pane.play()
     QApplication.processEvents()
-    assert pane._view.loaded_html is first_html, "resume must not reload the page"
-    assert any("__previewPlay" in c for c in pane._view.js_calls)
+    assert pane._media is media, "resume must reuse the player"
+    assert [c for c in media.calls if c.startswith("set_source")] == [
+        f"set_source:{video}"
+    ]
 
 
-def test_poll_reports_real_progress(pane):
+def test_position_reports_real_progress(pane, tmp_path):
     got = []
     pane.progress_changed.connect(lambda c, d: got.append((c, d)))
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
     pane.play_btn.click()
     QApplication.processEvents()
-    pane._view.state_result = {"state": 1, "time": 125.0, "duration": 4320.0, "error": 0}
-    pane._poll()
+    pane._media.positionChanged.emit(125_000)
     QApplication.processEvents()
     assert got == [(125.0, 4320.0)]
 
 
-def test_poll_paused_state_updates_button(pane):
+def test_duration_signal_updates_progress(pane, tmp_path):
+    got = []
+    pane.progress_changed.connect(lambda c, d: got.append((c, d)))
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
     pane.play_btn.click()
     QApplication.processEvents()
-    assert pane.is_playing
-    pane._view.state_result = {"state": 2, "time": 30.0, "duration": 4320.0, "error": 0}
-    pane._poll()
+    pane._media.durationChanged.emit(4_320_000)
     QApplication.processEvents()
-    assert not pane.is_playing
-    assert pane.play_btn.text() == "▶"
+    assert got == [(0.0, 4320.0)]
 
 
-def test_poll_ended_stops_poller(pane):
+def test_seek_calls_media_set_position(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
-    pane.play_btn.click()
-    QApplication.processEvents()
-    pane._view.state_result = {"state": 0, "time": 4320.0, "duration": 4320.0, "error": 0}
-    pane._poll()
-    QApplication.processEvents()
-    assert not pane.is_playing
-    assert not pane._poller.isActive()
-
-
-def test_seek_calls_js(pane):
-    pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
     pane.play_btn.click()
     QApplication.processEvents()
     pane.seek(90)
-    assert any("__previewSeek(90" in c for c in pane._view.js_calls)
+    assert "set_position:90000" in pane._media.calls
 
 
-def test_seek_before_play_is_a_noop(pane):
+def test_seek_before_play_is_a_noop(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
-    pane.seek(90)  # no view yet — must not crash
-    assert pane._view is None
+    pane.set_local_file(str(video))
+    pane.seek(90)  # no player yet — must not crash
+    assert pane._media is None
 
 
-def test_crop_change_while_playing_moves_video_live(pane):
+def test_media_error_falls_back_to_still_frame(pane, tmp_path):
+    errors = []
+    pane.error_occurred.connect(errors.append)
+    pane.set_thumbnail(banded_image())
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
+    pane.play_btn.click()
+    QApplication.processEvents()
+    pane._media.errorOccurred.emit(None, "Unsupported format")
+    QApplication.processEvents()
+    assert errors
+    # The REAL reason, never the old "embedding is disabled" mislabel.
+    assert "Unsupported format" in errors[0]
+    assert "embedding" not in errors[0]
+    assert not pane.is_playing
+    assert not pane.play_btn.isEnabled()
+    assert not pane._media.video.isVisible()
+    # The still poster is still there underneath.
+    assert poster_pixel(pane) == "#008000"
+
+
+def test_crop_change_while_playing_moves_video(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
+    pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
     pane.play_btn.click()
     QApplication.processEvents()
     pane.set_crop("left")
-    assert any("__previewCrop(0)" in c for c in pane._view.js_calls)
+    assert pane._media.video.geometry().x() == 0
     pane.set_crop("right")
-    assert any("__previewCrop(-216)" in c for c in pane._view.js_calls)
+    assert pane._media.video.geometry().x() == -216
 
 
-def test_crop_change_before_play_applies_at_load(pane):
+def test_crop_change_before_play_reslices_poster(pane):
+    pane.set_thumbnail(banded_image())
+    assert poster_pixel(pane) == "#008000"  # default crop: center
     pane.set_crop("right")
+    assert poster_pixel(pane) == "#0000ff"
+    pane.set_crop("left")
+    assert poster_pixel(pane) == "#ff0000"
+
+
+def test_set_thumbnail_slices_to_current_crop(pane):
+    pane.set_crop("left")
+    pane.set_thumbnail(banded_image())
+    assert poster_pixel(pane) == "#ff0000"
+
+
+def test_set_video_new_id_clears_local_file(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
     pane.set_video("abc123XYZ12", 4320)
-    pane.play_btn.click()
-    QApplication.processEvents()
-    assert "left:-216px" in pane._view.loaded_html
+    pane.set_local_file(str(video))
+    assert pane.play_btn.isEnabled()
+    pane.set_video("otherVID4567", 3600)
+    assert pane.local_file is None
+    assert not pane.play_btn.isEnabled()
+    assert "after the download" in pane.play_btn.toolTip()
 
 
-def test_set_thumbnail_sets_pixmap(pane):
-    img = QImage(100, 178, QImage.Format_RGB32)
-    img.fill(0x0E7490)
-    pane.set_thumbnail(img)
-    pix = pane.thumb_label.pixmap()
-    assert pix is not None and not pix.isNull()
+def test_set_video_same_id_keeps_local_file(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
+    pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
+    pane.set_video("abc123XYZ12", 4320)  # re-armed, same video
+    assert pane.local_file == str(video)
+    assert pane.play_btn.isEnabled()
 
 
-def test_webengine_unavailable_disables_play_without_crash(pane, monkeypatch):
-    def no_view(parent):
-        return None
-
-    p = PreviewPane(view_factory=no_view)
+def test_media_factory_none_disables_play_without_crash(qapp):
+    p = PreviewPane(media_factory=lambda parent: None)
     p.show()
     QApplication.processEvents()
     errors = []
     p.error_occurred.connect(errors.append)
+    video = Path(__file__).parent / "does-not-matter.mp4"
     p.set_video("abc123XYZ12", 4320)
-    p.play_btn.click()
-    QApplication.processEvents()
+    p.set_local_file(str(video))  # missing file -> stays disabled anyway
     assert not p.play_btn.isEnabled()
-    assert "WebEngine" in p.play_btn.toolTip()
-    assert not p.is_playing
-    assert errors, "expected an error_occurred signal"
-    assert p.playback_available is False
+    # Now with a real (empty) file the click must degrade gracefully.
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+        real = f.name
+    try:
+        p.set_local_file(real)
+        assert p.play_btn.isEnabled()
+        p.play_btn.click()
+        QApplication.processEvents()
+        assert not p.play_btn.isEnabled()
+        assert "not available" in p.play_btn.toolTip()
+        assert not p.is_playing
+        assert errors, "expected an error_occurred signal"
+        assert p.playback_available is False
+    finally:
+        Path(real).unlink(missing_ok=True)
     p.close()
     p.deleteLater()
     QApplication.processEvents()
 
 
-def test_embed_blocked_video_disables_play(pane):
-    errors = []
-    pane.error_occurred.connect(errors.append)
+def test_stop_hides_video_and_shows_poster(pane, tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake")
+    pane.set_thumbnail(banded_image())
     pane.set_video("abc123XYZ12", 4320)
+    pane.set_local_file(str(video))
     pane.play_btn.click()
     QApplication.processEvents()
-    pane._view.state_result = {"state": -1, "time": 0.0, "duration": 0.0, "error": 101}
-    pane._poll()
+    assert pane._media.video.isVisible()
+    pane.stop()
     QApplication.processEvents()
-    assert errors
-    assert "embedding" in errors[0]
-    assert not pane.play_btn.isEnabled()
     assert not pane.is_playing
+    assert "stop" in pane._media.calls
+    assert not pane._media.video.isVisible()
+    assert poster_pixel(pane) == "#008000"
 
 
 # ------------------------------------------------------------------ MainWindow wiring
 
 
-def test_link_info_arms_preview_play(window):
+def test_link_info_arms_preview_but_play_waits_for_download(window):
     assert not window.preview.play_btn.isEnabled()
     window._on_link_info(
         {
@@ -335,10 +481,12 @@ def test_link_info_arms_preview_play(window):
     )
     QApplication.processEvents()
     assert window.preview.video_id == "abc123XYZ12"
-    assert window.preview.play_btn.isEnabled()
-    assert window.preview.play_btn.toolTip() == "Play preview in 9:16"
-    # Still lazy: no real WebEngine view is created just by loading info.
-    assert window.preview._view is None
+    # v1.4.12: Play is DISABLED until the download lands — the embed
+    # that used to enable it here could never play H.264.
+    assert not window.preview.play_btn.isEnabled()
+    assert "after the download" in window.preview.play_btn.toolTip()
+    assert window.preview._media is None
+    assert "after the download" in window.preview_hint.text()
 
 
 def test_link_info_without_video_id_keeps_play_disabled(window):
@@ -374,14 +522,86 @@ def test_preview_progress_updates_seek_row(window):
 
 
 def test_preview_error_shows_in_hint_and_report(window):
-    window._on_preview_error("Preview unavailable: embedding is disabled.")
+    window._on_preview_error(
+        "Preview can't play this video here (unsupported format)."
+    )
     QApplication.processEvents()
-    assert "embedding" in window.preview_hint.text()
-    assert "embedding" in window.report_box.toPlainText()
+    assert "unsupported format" in window.preview_hint.text()
+    assert "unsupported format" in window.report_box.toPlainText()
 
 
-def test_screenshot_v12_for_manual_review(window, monkeypatch):
-    """v1.2 screen: preview Play overlay + seek row + hint."""
+def test_extract_preview_frame_real_video(window, tmp_path, monkeypatch):
+    """Real ffmpeg proof: a frame comes out of a real H.264 file."""
+    monkeypatch.setattr(ui_mod, "CACHE_DIR", tmp_path)
+    video = make_test_video(tmp_path / "video.mp4", duration_s=12)
+    out = tmp_path / "frame.png"
+    img = MainWindow._extract_preview_frame(str(video), str(out))
+    assert img is not None and not img.isNull()
+    assert img.width() == 320 and img.height() == 180
+    # A 2 s video is shorter than the 10 s first try — the 1 s
+    # fallback must still produce a frame.
+    short = make_test_video(tmp_path / "short.mp4", duration_s=2)
+    img2 = MainWindow._extract_preview_frame(str(short), str(tmp_path / "f2.png"))
+    assert img2 is not None and not img2.isNull()
+    # A missing file extracts nothing.
+    assert (
+        MainWindow._extract_preview_frame(
+            str(tmp_path / "nope.mp4"), str(tmp_path / "f3.png")
+        )
+        is None
+    )
+
+
+def test_maybe_arm_local_preview_arms_play_and_extracts_frame(
+    window, tmp_path, monkeypatch
+):
+    """Download done -> pane armed + real frame becomes the poster."""
+    monkeypatch.setattr(ui_mod, "CACHE_DIR", tmp_path)
+    video = make_test_video(tmp_path / "video.mp4", duration_s=12)
+    window._on_link_info(
+        {
+            "id": "abc123XYZ12",
+            "title": "Mega Drama Episode",
+            "duration": 4320,
+            "webpage_url": "https://www.youtube.com/watch?v=abc123XYZ12",
+            "thumbnail": "",
+        },
+        None,
+    )
+    QApplication.processEvents()
+    job = SimpleNamespace(id="job1", source_file=str(video))
+    window._current_job = job
+    window._maybe_arm_local_preview(job)
+    QApplication.processEvents()
+    assert window.preview.local_file == str(video)
+    assert window.preview.play_btn.isEnabled()
+    assert window.preview.play_btn.toolTip() == "Play preview in 9:16"
+    assert "Press ▶" in window.preview_hint.text()
+    pump(3.0)  # async ffmpeg extraction + callback
+    assert window._frame_img is not None and not window._frame_img.isNull()
+    assert window.preview.thumb_label.pixmap() is not None
+    # Second call for the same file is a no-op (guarded).
+    window._maybe_arm_local_preview(job)
+    assert window._preview_local_file == str(video)
+
+
+def test_refresh_preview_thumb_prefers_frame_over_thumbnail(window):
+    """The real extracted frame is the poster source, not the thumbnail."""
+    red = QImage(316, 178, QImage.Format_RGB32)
+    red.fill(QColor("red"))
+    green = QImage(316, 178, QImage.Format_RGB32)
+    green.fill(QColor("green"))
+    window._thumb_img = red
+    window._frame_img = green
+    window._refresh_preview_thumb()
+    QApplication.processEvents()
+    pix = window.preview.thumb_label.pixmap()
+    assert pix is not None and not pix.isNull()
+    assert pix.toImage().pixelColor(50, 89).name() == "#008000"
+
+
+def test_screenshot_v1412_for_manual_review(window, monkeypatch):
+    """v1.4.12 screen: still poster + Play disabled until download."""
     monkeypatch.setattr(
         downloader,
         "extract_info",
@@ -397,12 +617,13 @@ def test_screenshot_v12_for_manual_review(window, monkeypatch):
     QApplication.processEvents()
     window.continue_btn.click()
     pump(2.0)
-    assert window.preview.play_btn.isEnabled()
+    assert not window.preview.play_btn.isEnabled()
+    assert "after the download" in window.preview.play_btn.toolTip()
     window._on_preview_progress(125.0, 4320.0)
     QApplication.processEvents()
     shot_dir = Path(__file__).parent / "_screenshots"
     shot_dir.mkdir(exist_ok=True)
-    shot = shot_dir / "v12-preview-play.png"
+    shot = shot_dir / "v1412-preview-local.png"
     pix = window.grab()
     assert not pix.isNull()
     assert pix.save(str(shot), "PNG")

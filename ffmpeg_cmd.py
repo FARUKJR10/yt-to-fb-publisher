@@ -223,6 +223,48 @@ def thumbnail_filter(
     return f"{chain},{drawtext}"
 
 
+def build_frame_command(
+    input_path: str | Path,
+    at_s: float,
+    output_path: str | Path,
+) -> list[str]:
+    """ffmpeg argv: extract ONE still frame at ``at_s`` seconds.
+
+    ``-ss`` before ``-i`` = fast keyframe seek (same as the cut
+    command). Used for the local preview poster (v1.4.12): once the
+    video is downloaded, the pane shows a REAL frame instead of the
+    YouTube thumbnail.
+    """
+    return [
+        ffmpeg_exe(),
+        "-y",
+        "-ss",
+        f"{at_s:.3f}",
+        "-i",
+        str(input_path),
+        "-frames:v",
+        "1",
+        str(output_path),
+    ]
+
+
+def extract_frame(
+    input_path: str | Path,
+    at_s: float,
+    output_path: str | Path,
+    runner=run_quiet,
+) -> bool:
+    """Extract one frame from ``input_path`` at ``at_s`` seconds.
+
+    Returns True only when ffmpeg succeeded AND the output file
+    exists. ``runner`` is injectable for tests (a fake that copies
+    the file). A time past the end of the video fails (no frame) —
+    callers that need a frame from a short video retry at 1 s.
+    """
+    res = runner(build_frame_command(input_path, at_s, output_path))
+    return res.returncode == 0 and Path(output_path).is_file()
+
+
 # ---------------------------------------------------------------- LUT preview
 
 def build_lut_preview_command(
